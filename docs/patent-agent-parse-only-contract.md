@@ -16,7 +16,7 @@ Successful creation returns HTTP 201 and includes `status`, server-generated `ar
 
 `GET /api/v1/parse-only/artifacts/{artifact_id}` and `DELETE /api/v1/parse-only/artifacts/{artifact_id}` require the same API key, canonical scope in `X-Parse-Scope`, and matching `X-Parse-Scope-Signature`. The download is the `PhysicalExtractionEnvelope`, containing the canonical `PhysicalExtractionContent` and its content hash. Delete is idempotent for an authorized scope.
 
-`content_sha256` covers only canonical content. `envelope_sha256` covers the envelope and is expected to change when creation time changes. Artifacts are kept only in process memory for 15 minutes; object keys are server-generated and never exposed.
+`content_sha256` covers only canonical content. `envelope_sha256` covers the envelope and is expected to change when creation time changes. Artifacts use a shared TTL-backed store for 15 minutes; object keys are server-generated and never exposed. `PATENT_AGENT_PARSE_ONLY_STORE_DIR` may select the shared worker-visible store directory.
 
 ## Security and errors
 

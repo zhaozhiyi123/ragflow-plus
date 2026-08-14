@@ -118,6 +118,7 @@ def extract_pdf_physical(file_content, doc_id=None, progress_callback=None, pres
         if progress_callback:
             progress_callback(value, message)
 
+    completed = False
     try:
         with open(pdf_path, "wb") as file_obj:
             file_obj.write(file_content)
@@ -167,10 +168,11 @@ def extract_pdf_physical(file_content, doc_id=None, progress_callback=None, pres
             "temp_work_dir": work_dir,
         }
         if preserve_working_files:
+            completed = True
             return result
         return {"pages": pages, "blocks": blocks}
     finally:
-        if not preserve_working_files:
+        if not preserve_working_files or not completed:
             shutil.rmtree(work_dir, ignore_errors=True)
 
 

@@ -3,7 +3,7 @@ import importlib.util
 import json
 import sys
 import types
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -44,8 +44,9 @@ def physical_parser(_: bytes):
 
 
 @pytest.fixture(autouse=True)
-def parse_scope_secret(monkeypatch):
+def parse_scope_secret(monkeypatch, tmp_path):
     monkeypatch.setenv("PATENT_AGENT_PARSE_SCOPE_SECRET", SECRET)
+    monkeypatch.setenv("PATENT_AGENT_PARSE_ONLY_STORE_DIR", str(tmp_path / "shared-store"))
 
 
 def create(service, request_scope=None, source_sha256=SOURCE_SHA256, **kwargs):
@@ -58,7 +59,14 @@ def create(service, request_scope=None, source_sha256=SOURCE_SHA256, **kwargs):
 
 
 def test_same_physical_content_has_deterministic_content_hash_and_fresh_envelope():
-    timestamps = iter([datetime(2026, 8, 14, 11, 45, tzinfo=timezone.utc), datetime(2026, 8, 14, 11, 46, tzinfo=timezone.utc)])
+    timestamps = iter(
+        [
+            datetime(2026, 8, 14, 11, 44, tzinfo=timezone.utc),
+            datetime(2026, 8, 14, 11, 45, tzinfo=timezone.utc),
+            datetime(2026, 8, 14, 11, 45, 30, tzinfo=timezone.utc),
+            datetime(2026, 8, 14, 11, 46, tzinfo=timezone.utc),
+        ]
+    )
     service = ParseOnlyService(physical_parser=physical_parser, clock=lambda: next(timestamps))
 
     first = create(service)
@@ -175,7 +183,66 @@ def test_malformed_physical_results_are_mapped_to_a_stable_contract_code():
     assert error.value.code == "physical_extraction_failed"
 
 
-def test_physical_pdf_extraction_does_not_call_embedding_or_elasticsearch(monkeypatch):
+def test_deleted_tombstone_rejects_a_different_valid_scope():
+    service = ParseOnlyService(physical_parser=physical_parser)
+    artifact = create(service)
+    original_scope = scope()
+    original_signature = sign_scope(canonical_json(original_scope))
+    different_scope = scope(case_id="case-other")
+
+    service.delete_artifact(artifact["artifact_id"], original_scope, original_signature)
+
+    with pytest.raises(ParseOnlyContractError) as error:
+        service.delete_artifact(
+            artifact["artifact_id"],
+            different_scope,
+            sign_scope(canonical_json(different_scope)),
+        )
+
+    assert error.value.code == "scope_mismatch"
+
+
+def test_expired_artifacts_are_swept_and_delete_reports_expired_lifecycle(tmp_path):
+    now = [datetime(2026, 8, 14, 12, 0, tzinfo=timezone.utc)]
+    service = ParseOnlyService(
+        physical_parser=physical_parser,
+        clock=lambda: now[0],
+        artifact_ttl=timedelta(seconds=1),
+        store_dir=tmp_path,
+    )
+    artifact = create(service)
+    now[0] += timedelta(seconds=2)
+
+    create(service)
+
+    record_path = tmp_path / f"{artifact['artifact_id']}.json"
+    assert "Patent reference D1" not in record_path.read_text(encoding="utf-8")
+    with pytest.raises(ParseOnlyContractError) as error:
+        service.delete_artifact(artifact["artifact_id"], scope(), sign_scope(canonical_json(scope())))
+    assert error.value.code == "artifact_expired"
+
+
+def test_independent_services_share_ttl_artifacts_and_scope_bound_deletion(tmp_path):
+    creator = ParseOnlyService(physical_parser=physical_parser, store_dir=tmp_path)
+    reader = ParseOnlyService(physical_parser=physical_parser, store_dir=tmp_path)
+    artifact = create(creator)
+    request_scope = scope()
+    signature = sign_scope(canonical_json(request_scope))
+
+    assert reader.get_artifact(artifact["artifact_id"], request_scope, signature)["content_sha256"] == artifact["content_sha256"]
+    assert reader.delete_artifact(artifact["artifact_id"], request_scope, signature)["status"] == "deleted"
+
+
+def test_preserved_pdf_work_directory_is_cleaned_when_extraction_fails(monkeypatch, tmp_path):
+    parser_module = _load_physical_parser_module(monkeypatch, tmp_path, fail_pipeline=True)
+
+    with pytest.raises(RuntimeError, match="MinerU failure"):
+        parser_module.extract_pdf_physical(PDF_BYTES, preserve_working_files=True)
+
+    assert not (tmp_path / "parse_only_physical-test_").exists()
+
+
+def _load_physical_parser_module(monkeypatch, tmp_path, fail_pipeline=False):
     package = types.ModuleType("parse_only_parser_test")
     package.__path__ = []
     package.logger = types.SimpleNamespace(info=lambda *_: None, warning=lambda *_: None, error=lambda *_: None)
@@ -215,8 +282,13 @@ def test_physical_pdf_extraction_does_not_call_embedding_or_elasticsearch(monkey
         def __init__(self, *_):
             pass
 
+    def get_content_list(_):
+        if fail_pipeline:
+            raise RuntimeError("MinerU failure")
+        return [{"type": "text", "text": "Physical extraction"}]
+
     pipe_result = types.SimpleNamespace(
-        get_content_list=lambda _: [{"type": "text", "text": "Physical extraction"}],
+        get_content_list=get_content_list,
         get_middle_json=lambda: json.dumps({"pdf_info": [{"preproc_blocks": [{"bbox": [1, 2, 3, 4]}]}]}),
     )
     modules = {
@@ -241,9 +313,21 @@ def test_physical_pdf_extraction_does_not_call_embedding_or_elasticsearch(monkey
     parser_path = Path(__file__).parents[1] / "services" / "knowledgebases" / "document_parser.py"
     spec = importlib.util.spec_from_file_location("parse_only_parser_test.document_parser", parser_path)
     parser_module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = parser_module
+    monkeypatch.setitem(sys.modules, spec.name, parser_module)
     spec.loader.exec_module(parser_module)
+    work_dir = tmp_path / "parse_only_physical-test_"
+
+    def make_work_dir(**_kwargs):
+        work_dir.mkdir()
+        return str(work_dir)
+
+    monkeypatch.setattr(parser_module.tempfile, "mkdtemp", make_work_dir)
     monkeypatch.setattr(parser_module.requests, "post", lambda *_args, **_kwargs: pytest.fail("Embedding HTTP must not be called"))
+    return parser_module
+
+
+def test_physical_pdf_extraction_does_not_call_embedding_or_elasticsearch(monkeypatch, tmp_path):
+    parser_module = _load_physical_parser_module(monkeypatch, tmp_path)
 
     result = parser_module.extract_pdf_physical(PDF_BYTES)
 

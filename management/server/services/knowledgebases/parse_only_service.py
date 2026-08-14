@@ -4,8 +4,10 @@ import hashlib
 import hmac
 import json
 import os
+import tempfile
 import uuid
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any, Callable, Literal
 
 from pydantic import BaseModel, VERSION
@@ -120,18 +122,21 @@ def sign_scope(canonical_scope: bytes, secret: bytes | None = None) -> str:
 
 
 class ParseOnlyService:
-    """Keeps parse-only artifacts in process memory until their TTL expires."""
+    """Stores short-lived artifacts in a shared, TTL-backed filesystem directory."""
 
     def __init__(
         self,
         physical_parser: Callable[[bytes], dict[str, Any]] | None = None,
         clock: Callable[[], datetime] | None = None,
         artifact_ttl: timedelta = timedelta(minutes=15),
+        store_dir: Path | str | None = None,
     ):
         self._physical_parser = physical_parser or self._parse_pdf_physical
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._artifact_ttl = artifact_ttl
-        self._artifacts: dict[str, dict[str, Any]] = {}
+        configured_dir = store_dir or os.environ.get("PATENT_AGENT_PARSE_ONLY_STORE_DIR")
+        self._store_dir = Path(configured_dir or Path(tempfile.gettempdir()) / "ragflow-plus-parse-only")
+        self._store_dir.mkdir(parents=True, exist_ok=True)
 
     @staticmethod
     def _parse_pdf_physical(file_bytes: bytes) -> dict[str, Any]:
@@ -151,6 +156,7 @@ class ParseOnlyService:
         expected_content_sha256: str | None = None,
         tenant_id: str | None = None,
     ) -> dict[str, Any]:
+        self._sweep_expired()
         request_scope, scope_sha256 = self._validate_scope(parse_scope, scope_signature, tenant_id)
         if physical_extraction_profile != PHYSICAL_EXTRACTION_PROFILE:
             raise ParseOnlyContractError("invalid_physical_extraction_profile")
@@ -187,27 +193,34 @@ class ParseOnlyService:
         envelope = PhysicalExtractionEnvelope(content=content, content_sha256=content_sha256, scope_sha256=scope_sha256, created_at=created_at)
         artifact_id = f"pe-{uuid.uuid4().hex[:26].upper()}"
         expires_at = created_at + self._artifact_ttl
-        self._artifacts[artifact_id] = {
+        artifact = {
+            "lifecycle": "active",
             "object_key": f"parse-only/{uuid.uuid4().hex}",
             "scope_sha256": scope_sha256,
-            "envelope": envelope,
+            "envelope": _model_dump(envelope),
             "envelope_sha256": _sha256(canonical_json(envelope)),
-            "expires_at": expires_at,
+            "expires_at": _isoformat(expires_at),
         }
-        return self._summary(artifact_id, self._artifacts[artifact_id])
+        self._write_record(artifact_id, artifact)
+        return self._summary(artifact_id, artifact)
 
     def get_artifact(self, artifact_id: str, parse_scope: dict[str, Any], scope_signature: str, tenant_id: str | None = None) -> dict[str, Any]:
+        self._sweep_expired()
         _, scope_sha256 = self._validate_scope(parse_scope, scope_signature, tenant_id)
         artifact = self._get_authorized_artifact(artifact_id, scope_sha256)
-        return _model_dump(artifact["envelope"])
+        return artifact["envelope"]
 
     def delete_artifact(self, artifact_id: str, parse_scope: dict[str, Any], scope_signature: str, tenant_id: str | None = None) -> dict[str, str]:
+        self._sweep_expired()
         _, scope_sha256 = self._validate_scope(parse_scope, scope_signature, tenant_id)
-        artifact = self._artifacts.get(artifact_id)
+        artifact = self._read_record(artifact_id)
         if artifact is not None:
             if not hmac.compare_digest(artifact["scope_sha256"], scope_sha256):
                 raise ParseOnlyContractError("scope_mismatch")
-            self._artifacts.pop(artifact_id, None)
+            if artifact["lifecycle"] == "expired":
+                raise ParseOnlyContractError("artifact_expired")
+            if artifact["lifecycle"] == "active":
+                self._write_tombstone(artifact_id, artifact["scope_sha256"], "deleted", self._parse_datetime(artifact["expires_at"]))
         return {"status": "deleted", "artifact_id": artifact_id}
 
     def _validate_scope(self, parse_scope: dict[str, Any], scope_signature: str, tenant_id: str | None) -> tuple[ParseRequestScope, str]:
@@ -223,15 +236,65 @@ class ParseOnlyService:
         return request_scope, _sha256(canonical_scope)
 
     def _get_authorized_artifact(self, artifact_id: str, scope_sha256: str) -> dict[str, Any]:
-        artifact = self._artifacts.get(artifact_id)
+        artifact = self._read_record(artifact_id)
         if artifact is None:
             raise ParseOnlyContractError("artifact_not_found")
         if not hmac.compare_digest(artifact["scope_sha256"], scope_sha256):
             raise ParseOnlyContractError("scope_mismatch")
-        if self._clock() >= artifact["expires_at"]:
-            self._artifacts.pop(artifact_id, None)
+        if artifact["lifecycle"] == "expired":
             raise ParseOnlyContractError("artifact_expired")
+        if artifact["lifecycle"] != "active":
+            raise ParseOnlyContractError("artifact_not_found")
         return artifact
+
+    def _sweep_expired(self) -> None:
+        now = self._clock()
+        for path in self._store_dir.glob("pe-*.json"):
+            artifact = self._read_record_path(path)
+            if artifact is None:
+                continue
+            if artifact["lifecycle"] == "active" and now >= self._parse_datetime(artifact["expires_at"]):
+                self._write_tombstone(path.stem, artifact["scope_sha256"], "expired", now + self._artifact_ttl)
+            elif artifact["lifecycle"] != "active" and now >= self._parse_datetime(artifact["tombstone_expires_at"]):
+                path.unlink(missing_ok=True)
+
+    def _write_tombstone(self, artifact_id: str, scope_sha256: str, lifecycle: str, expires_at: datetime) -> None:
+        self._write_record(
+            artifact_id,
+            {
+                "lifecycle": lifecycle,
+                "scope_sha256": scope_sha256,
+                "tombstone_expires_at": _isoformat(expires_at),
+            },
+        )
+
+    def _record_path(self, artifact_id: str) -> Path | None:
+        if not artifact_id.startswith("pe-") or not all(char.isalnum() or char == "-" for char in artifact_id):
+            return None
+        return self._store_dir / f"{artifact_id}.json"
+
+    def _read_record(self, artifact_id: str) -> dict[str, Any] | None:
+        path = self._record_path(artifact_id)
+        return self._read_record_path(path) if path else None
+
+    @staticmethod
+    def _read_record_path(path: Path) -> dict[str, Any] | None:
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except (FileNotFoundError, json.JSONDecodeError, OSError):
+            return None
+
+    def _write_record(self, artifact_id: str, artifact: dict[str, Any]) -> None:
+        path = self._record_path(artifact_id)
+        if path is None:
+            raise ParseOnlyContractError("artifact_not_found")
+        temporary_path = path.with_suffix(f".{uuid.uuid4().hex}.tmp")
+        temporary_path.write_bytes(canonical_json(artifact))
+        os.replace(temporary_path, path)
+
+    @staticmethod
+    def _parse_datetime(value: str) -> datetime:
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
 
     @staticmethod
     def _summary(artifact_id: str, artifact: dict[str, Any]) -> dict[str, Any]:
@@ -239,13 +302,13 @@ class ParseOnlyService:
         return {
             "status": "succeeded",
             "artifact_id": artifact_id,
-            "content_sha256": envelope.content_sha256,
+            "content_sha256": envelope["content_sha256"],
             "envelope_sha256": artifact["envelope_sha256"],
-            "scope_sha256": envelope.scope_sha256,
-            "source_sha256": envelope.content.source_sha256,
+            "scope_sha256": envelope["scope_sha256"],
+            "source_sha256": envelope["content"]["source_sha256"],
             "schema_version": SCHEMA_VERSION,
             "physical_extraction_profile": PHYSICAL_EXTRACTION_PROFILE,
             "upstream_commit": UPSTREAM_COMMIT,
             "fork_patch_version": FORK_PATCH_VERSION,
-            "expires_at": _isoformat(artifact["expires_at"]),
+            "expires_at": artifact["expires_at"],
         }
