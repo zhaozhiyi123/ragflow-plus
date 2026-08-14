@@ -104,6 +104,76 @@ def capture_stdout_stderr(doc_id):
         sys.stderr = old_stderr
 
 
+def extract_pdf_physical(file_content, doc_id=None, progress_callback=None, preserve_working_files=False):
+    """Extract deterministic PDF pages and blocks without embedding or indexing."""
+    if not file_content.startswith(b"%PDF-"):
+        raise ValueError("PDF bytes are required")
+
+    work_id = doc_id or generate_uuid()
+    work_dir = tempfile.mkdtemp(prefix=f"parse_only_{work_id}_")
+    pdf_path = os.path.join(work_dir, "source.pdf")
+    image_dir = os.path.join(work_dir, "images")
+
+    def progress(value, message):
+        if progress_callback:
+            progress_callback(value, message)
+
+    try:
+        with open(pdf_path, "wb") as file_obj:
+            file_obj.write(file_content)
+        progress(0.3, "Using MinerU parser")
+        reader = FileBasedDataReader("")
+        dataset = PymuDocDataset(reader.read(pdf_path))
+        is_ocr = dataset.classify() == SupportedPdfParseMethod.OCR
+        progress(0.4, "Parsing PDF")
+        inference = dataset.apply(doc_analyze, ocr=is_ocr)
+        os.makedirs(image_dir, exist_ok=True)
+        writer = FileBasedDataWriter(image_dir)
+        pipe_result = inference.pipe_ocr_mode(writer) if is_ocr else inference.pipe_txt_mode(writer)
+        progress(0.8, "Extracting physical content")
+        content_list = pipe_result.get_content_list(os.path.basename(image_dir))
+        middle_json_content = json.loads(pipe_result.get_middle_json())
+
+        page_data = middle_json_content.get("pdf_info", []) if isinstance(middle_json_content, dict) else []
+        block_locations = []
+        for page_index, page in enumerate(page_data):
+            for block in page.get("preproc_blocks", []):
+                block_locations.append((page_index, get_bbox_from_block(block)))
+
+        blocks = []
+        for reading_order, item in enumerate(content_list):
+            page_index, bbox = block_locations[reading_order] if reading_order < len(block_locations) else (0, [0, 0, 0, 0])
+            if not (isinstance(bbox, list) and len(bbox) == 4 and all(isinstance(value, (int, float)) for value in bbox)):
+                bbox = [0, 0, 0, 0]
+            text = item.get("text", "")
+            if item.get("type") == "table":
+                caption = item.get("table_caption", [])
+                text = (" ".join(caption) if isinstance(caption, list) else str(caption or "")) + item.get("table_body", "")
+            blocks.append({
+                "block_id": f"block-{reading_order:06d}",
+                "page_index": page_index,
+                "block_type": item.get("type", "text"),
+                "text": text,
+                "bbox": bbox,
+                "reading_order": reading_order,
+            })
+        pages = [{"page_index": index} for index in range(max(len(page_data), 1 if blocks else 0))]
+        result = {
+            "pages": pages,
+            "blocks": blocks,
+            "content_list": content_list,
+            "middle_json_content": middle_json_content,
+            "temp_image_dir": image_dir,
+            "temp_work_dir": work_dir,
+        }
+        if preserve_working_files:
+            return result
+        return {"pages": pages, "blocks": blocks}
+    finally:
+        if not preserve_working_files:
+            shutil.rmtree(work_dir, ignore_errors=True)
+
+
 def perform_parse(doc_id, doc_info, file_info, embedding_config, kb_info):
     """
     执行文档解析的核心逻辑
@@ -119,6 +189,7 @@ def perform_parse(doc_id, doc_info, file_info, embedding_config, kb_info):
     """
     temp_pdf_path = None
     temp_image_dir = None
+    temp_work_dir = None
     start_time = time.time()
     middle_json_content = None  # 初始化 middle_json_content
     image_info_list = []  # 图片信息列表
@@ -195,40 +266,12 @@ def perform_parse(doc_id, doc_info, file_info, embedding_config, kb_info):
         # 2. 根据文件类型选择解析器
         content_list = []
         if file_type.endswith("pdf"):
-            update_progress(0.3, "使用MinerU解析器")
-
-            # 创建临时文件保存PDF内容
-            temp_dir = tempfile.gettempdir()
-            temp_pdf_path = os.path.join(temp_dir, f"{doc_id}.pdf")
-            with open(temp_pdf_path, "wb") as f:
-                f.write(file_content)
-
-            # 使用MinerU处理，并捕获详细输出
             with capture_stdout_stderr(doc_id):
-                reader = FileBasedDataReader("")
-                pdf_bytes = reader.read(temp_pdf_path)
-                ds = PymuDocDataset(pdf_bytes)
-
-                update_progress(0.3, "分析PDF类型")
-                is_ocr = ds.classify() == SupportedPdfParseMethod.OCR
-                mode_msg = "OCR模式" if is_ocr else "文本模式"
-                update_progress(0.4, f"使用{mode_msg}处理PDF，正在进行详细解析...")
-
-                infer_result = ds.apply(doc_analyze, ocr=is_ocr)
-
-                # 设置临时输出目录
-                temp_image_dir = os.path.join(temp_dir, f"images_{doc_id}")
-                os.makedirs(temp_image_dir, exist_ok=True)
-                image_writer = FileBasedDataWriter(temp_image_dir)
-
-                update_progress(0.6, f"处理{mode_msg}结果")
-                pipe_result = infer_result.pipe_ocr_mode(image_writer) if is_ocr else infer_result.pipe_txt_mode(image_writer)
-
-                update_progress(0.8, "提取内容")
-                content_list = pipe_result.get_content_list(os.path.basename(temp_image_dir))
-                # 获取内容列表（JSON格式）
-                middle_content = pipe_result.get_middle_json()
-                middle_json_content = json.loads(middle_content)
+                physical_result = extract_pdf_physical(file_content, doc_id=doc_id, progress_callback=update_progress, preserve_working_files=True)
+            content_list = physical_result["content_list"]
+            middle_json_content = physical_result["middle_json_content"]
+            temp_image_dir = physical_result["temp_image_dir"]
+            temp_work_dir = physical_result["temp_work_dir"]
 
         elif file_type.endswith("word") or file_type.endswith("ppt") or file_type.endswith("txt") or file_type.endswith("md") or file_type.endswith("html"):
             update_progress(0.3, "使用MinerU解析器")
@@ -678,5 +721,7 @@ def perform_parse(doc_id, doc_info, file_info, embedding_config, kb_info):
                 os.remove(temp_pdf_path)
             if temp_image_dir and os.path.exists(temp_image_dir):
                 shutil.rmtree(temp_image_dir, ignore_errors=True)
+            if temp_work_dir and os.path.exists(temp_work_dir):
+                shutil.rmtree(temp_work_dir, ignore_errors=True)
         except Exception as clean_e:
             logger.error(f"[Parser-WARNING] 清理临时文件失败: {clean_e}")
