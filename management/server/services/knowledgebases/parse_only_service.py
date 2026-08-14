@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import json
 import os
+import stat
 import tempfile
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -17,6 +18,7 @@ UPSTREAM_COMMIT = "0c84e64c8dd8fe1d17988c1151e4dd817a96e60e"
 FORK_PATCH_VERSION = "patent-agent-parse-only-v1"
 SCHEMA_VERSION = "patent-physical-extraction-v1"
 PHYSICAL_EXTRACTION_PROFILE = "mineru_pdf_v1"
+ARTIFACT_STORE_UNAVAILABLE = "artifact_store_unavailable"
 
 
 if VERSION.startswith("2"):
@@ -134,9 +136,15 @@ class ParseOnlyService:
         self._physical_parser = physical_parser or self._parse_pdf_physical
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._artifact_ttl = artifact_ttl
-        configured_dir = store_dir or os.environ.get("PATENT_AGENT_PARSE_ONLY_STORE_DIR")
-        self._store_dir = Path(configured_dir or Path(tempfile.gettempdir()) / "ragflow-plus-parse-only")
-        self._store_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            configured_dir = store_dir or os.environ.get("PATENT_AGENT_PARSE_ONLY_STORE_DIR")
+            self._store_dir = Path(configured_dir or Path(tempfile.gettempdir()) / "ragflow-plus-parse-only")
+            self._store_dir.mkdir(parents=True, exist_ok=True)
+            self._harden_directory()
+        except ParseOnlyContractError:
+            raise
+        except OSError as exc:
+            raise self._store_error(exc) from exc
 
     @staticmethod
     def _parse_pdf_physical(file_bytes: bytes) -> dict[str, Any]:
@@ -215,12 +223,17 @@ class ParseOnlyService:
         _, scope_sha256 = self._validate_scope(parse_scope, scope_signature, tenant_id)
         artifact = self._read_record(artifact_id)
         if artifact is not None:
-            if not hmac.compare_digest(artifact["scope_sha256"], scope_sha256):
-                raise ParseOnlyContractError("scope_mismatch")
-            if artifact["lifecycle"] == "expired":
-                raise ParseOnlyContractError("artifact_expired")
-            if artifact["lifecycle"] == "active":
-                self._write_tombstone(artifact_id, artifact["scope_sha256"], "deleted", self._parse_datetime(artifact["expires_at"]))
+            try:
+                if not hmac.compare_digest(artifact["scope_sha256"], scope_sha256):
+                    raise ParseOnlyContractError("scope_mismatch")
+                if artifact["lifecycle"] == "expired":
+                    raise ParseOnlyContractError("artifact_expired")
+                if artifact["lifecycle"] == "active":
+                    self._write_tombstone(artifact_id, artifact["scope_sha256"], "deleted", self._parse_datetime(artifact["expires_at"]))
+            except ParseOnlyContractError:
+                raise
+            except (KeyError, TypeError, ValueError) as exc:
+                raise self._store_error(exc) from exc
         return {"status": "deleted", "artifact_id": artifact_id}
 
     def _validate_scope(self, parse_scope: dict[str, Any], scope_signature: str, tenant_id: str | None) -> tuple[ParseRequestScope, str]:
@@ -239,24 +252,40 @@ class ParseOnlyService:
         artifact = self._read_record(artifact_id)
         if artifact is None:
             raise ParseOnlyContractError("artifact_not_found")
-        if not hmac.compare_digest(artifact["scope_sha256"], scope_sha256):
-            raise ParseOnlyContractError("scope_mismatch")
-        if artifact["lifecycle"] == "expired":
-            raise ParseOnlyContractError("artifact_expired")
-        if artifact["lifecycle"] != "active":
-            raise ParseOnlyContractError("artifact_not_found")
-        return artifact
+        try:
+            if not hmac.compare_digest(artifact["scope_sha256"], scope_sha256):
+                raise ParseOnlyContractError("scope_mismatch")
+            if artifact["lifecycle"] == "expired":
+                raise ParseOnlyContractError("artifact_expired")
+            if artifact["lifecycle"] != "active":
+                raise ParseOnlyContractError("artifact_not_found")
+            return artifact
+        except ParseOnlyContractError:
+            raise
+        except (KeyError, TypeError, ValueError) as exc:
+            raise self._store_error(exc) from exc
 
     def _sweep_expired(self) -> None:
         now = self._clock()
-        for path in self._store_dir.glob("pe-*.json"):
-            artifact = self._read_record_path(path)
-            if artifact is None:
-                continue
-            if artifact["lifecycle"] == "active" and now >= self._parse_datetime(artifact["expires_at"]):
-                self._write_tombstone(path.stem, artifact["scope_sha256"], "expired", now + self._artifact_ttl)
-            elif artifact["lifecycle"] != "active" and now >= self._parse_datetime(artifact["tombstone_expires_at"]):
-                path.unlink(missing_ok=True)
+        try:
+            artifact_paths = list(self._store_dir.glob("pe-*.json"))
+            temporary_paths = list(self._store_dir.glob("pe-*.tmp"))
+        except OSError as exc:
+            raise self._store_error(exc) from exc
+        try:
+            for path in artifact_paths:
+                artifact = self._read_record_path(path)
+                if artifact is None:
+                    continue
+                if artifact["lifecycle"] == "active" and now >= self._parse_datetime(artifact["expires_at"]):
+                    self._write_tombstone(path.stem, artifact["scope_sha256"], "expired", now + self._artifact_ttl)
+                elif artifact["lifecycle"] != "active" and now >= self._parse_datetime(artifact["tombstone_expires_at"]):
+                    self._unlink_path(path)
+            self._sweep_stale_temporary_files(temporary_paths, now)
+        except ParseOnlyContractError:
+            raise
+        except (KeyError, TypeError, ValueError, OSError) as exc:
+            raise self._store_error(exc) from exc
 
     def _write_tombstone(self, artifact_id: str, scope_sha256: str, lifecycle: str, expires_at: datetime) -> None:
         self._write_record(
@@ -277,20 +306,150 @@ class ParseOnlyService:
         path = self._record_path(artifact_id)
         return self._read_record_path(path) if path else None
 
-    @staticmethod
-    def _read_record_path(path: Path) -> dict[str, Any] | None:
+    def _read_record_path(self, path: Path) -> dict[str, Any] | None:
         try:
             return json.loads(path.read_text(encoding="utf-8"))
-        except (FileNotFoundError, json.JSONDecodeError, OSError):
+        except FileNotFoundError:
             return None
+        except (json.JSONDecodeError, OSError) as exc:
+            raise self._store_error(exc) from exc
 
     def _write_record(self, artifact_id: str, artifact: dict[str, Any]) -> None:
         path = self._record_path(artifact_id)
         if path is None:
             raise ParseOnlyContractError("artifact_not_found")
         temporary_path = path.with_suffix(f".{uuid.uuid4().hex}.tmp")
-        temporary_path.write_bytes(canonical_json(artifact))
-        os.replace(temporary_path, path)
+        replaced = False
+        try:
+            self._write_temporary_record(temporary_path, canonical_json(artifact))
+            os.replace(temporary_path, path)
+            replaced = True
+            self._harden_file(path)
+        except ParseOnlyContractError:
+            if replaced:
+                self._unlink_path(path)
+            raise
+        except OSError as exc:
+            if replaced:
+                self._unlink_path(path)
+            raise self._store_error(exc) from exc
+        finally:
+            if not replaced:
+                self._unlink_path(temporary_path)
+
+    def _write_temporary_record(self, temporary_path: Path, payload: bytes) -> None:
+        descriptor = None
+        try:
+            descriptor = os.open(temporary_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            os.write(descriptor, b"\0")
+            os.lseek(descriptor, 0, os.SEEK_SET)
+            self._lock_temporary_file(descriptor)
+            os.lseek(descriptor, 0, os.SEEK_SET)
+            with os.fdopen(descriptor, "wb", closefd=False) as temporary_file:
+                temporary_file.write(payload)
+                temporary_file.flush()
+                os.fsync(temporary_file.fileno())
+            self._harden_file(temporary_path)
+        finally:
+            if descriptor is not None:
+                try:
+                    self._unlock_temporary_file(descriptor)
+                finally:
+                    os.close(descriptor)
+
+    def _sweep_stale_temporary_files(self, temporary_paths: list[Path], now: datetime) -> None:
+        for path in temporary_paths:
+            try:
+                modified_at = datetime.fromtimestamp(path.stat().st_mtime, timezone.utc)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                raise self._store_error(exc) from exc
+            if now < modified_at + self._artifact_ttl or self._temporary_file_is_locked(path):
+                continue
+            self._unlink_path(path)
+
+    @staticmethod
+    def _lock_temporary_file(descriptor: int) -> None:
+        if os.name == "posix":
+            import fcntl
+
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+        elif os.name == "nt":
+            import msvcrt
+
+            msvcrt.locking(descriptor, msvcrt.LK_LOCK, 1)
+
+    @staticmethod
+    def _unlock_temporary_file(descriptor: int) -> None:
+        if os.name == "posix":
+            import fcntl
+
+            fcntl.flock(descriptor, fcntl.LOCK_UN)
+        elif os.name == "nt":
+            import msvcrt
+
+            os.lseek(descriptor, 0, os.SEEK_SET)
+            msvcrt.locking(descriptor, msvcrt.LK_UNLCK, 1)
+
+    def _temporary_file_is_locked(self, path: Path) -> bool:
+        descriptor = None
+        try:
+            descriptor = os.open(path, os.O_RDONLY)
+            if os.name == "posix":
+                import fcntl
+
+                try:
+                    fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return True
+                fcntl.flock(descriptor, fcntl.LOCK_UN)
+            elif os.name == "nt":
+                import msvcrt
+
+                try:
+                    msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)
+                except OSError:
+                    return True
+                self._unlock_temporary_file(descriptor)
+            return False
+        except FileNotFoundError:
+            return True
+        except OSError as exc:
+            raise self._store_error(exc) from exc
+        finally:
+            if descriptor is not None:
+                os.close(descriptor)
+
+    def _harden_directory(self) -> None:
+        self._harden_path(self._store_dir, 0o700)
+
+    def _harden_file(self, path: Path) -> None:
+        self._harden_path(path, 0o600)
+
+    @staticmethod
+    def _harden_path(path: Path, mode: int) -> None:
+        if os.name != "posix":
+            return
+        try:
+            os.chmod(path, mode)
+            metadata = path.stat()
+            if stat.S_IMODE(metadata.st_mode) != mode or (hasattr(os, "getuid") and metadata.st_uid != os.getuid()):
+                raise OSError("private artifact storage permissions are unavailable")
+        except OSError as exc:
+            raise ParseOnlyContractError(ARTIFACT_STORE_UNAVAILABLE) from exc
+
+    def _unlink_path(self, path: Path) -> None:
+        try:
+            path.unlink(missing_ok=True)
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            raise self._store_error(exc) from exc
+
+    @staticmethod
+    def _store_error(_exc: Exception) -> ParseOnlyContractError:
+        return ParseOnlyContractError(ARTIFACT_STORE_UNAVAILABLE)
 
     @staticmethod
     def _parse_datetime(value: str) -> datetime:

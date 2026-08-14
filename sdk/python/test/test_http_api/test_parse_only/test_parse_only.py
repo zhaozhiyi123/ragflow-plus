@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 from flask import Blueprint, Flask, jsonify, request
 
-from management.server.services.knowledgebases.parse_only_service import ParseOnlyService, canonical_json, sign_scope
+from management.server.services.knowledgebases.parse_only_service import ParseOnlyContractError, ParseOnlyService, canonical_json, sign_scope
 
 
 PDF_BYTES = b"%PDF-1.7\nreference patent D1\n%%EOF"
@@ -71,7 +71,9 @@ def client(monkeypatch):
     route_module.parse_only_service = ParseOnlyService(physical_parser=physical_parser)
     app = Flask(__name__)
     app.register_blueprint(route_module.manager, url_prefix="/api/v1")
-    return app.test_client()
+    test_client = app.test_client()
+    test_client.parse_only_route = route_module
+    return test_client
 
 
 def auth_headers(request_scope):
@@ -115,3 +117,16 @@ def test_parse_only_http_contract_is_scope_bound_and_does_not_index(client):
     assert deleted.status_code == 200
     assert deleted.get_json()["status"] == "deleted"
     assert client.delete(f"/api/v1/parse-only/artifacts/{summary['artifact_id']}", headers=download_headers).status_code == 200
+
+
+def test_artifact_store_failure_has_a_safe_stable_http_contract(client):
+    class UnavailableStore:
+        def create_artifact(self, **_kwargs):
+            raise ParseOnlyContractError("artifact_store_unavailable")
+
+    client.parse_only_route.parse_only_service = UnavailableStore()
+
+    response = post_artifact(client)
+
+    assert response.status_code == 503
+    assert response.get_json() == {"code": "artifact_store_unavailable", "message": "Artifact storage is temporarily unavailable."}

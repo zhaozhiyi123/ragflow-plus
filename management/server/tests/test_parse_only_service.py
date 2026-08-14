@@ -1,6 +1,8 @@
 import hashlib
 import importlib.util
 import json
+import os
+import stat
 import sys
 import types
 from datetime import datetime, timedelta, timezone
@@ -14,6 +16,7 @@ from management.server.services.knowledgebases.parse_only_service import (
     canonical_json,
     sign_scope,
 )
+from management.server.services.knowledgebases import parse_only_service as parse_only_service_module
 
 
 PDF_BYTES = b"%PDF-1.7\nreference patent D1\n%%EOF"
@@ -231,6 +234,137 @@ def test_independent_services_share_ttl_artifacts_and_scope_bound_deletion(tmp_p
 
     assert reader.get_artifact(artifact["artifact_id"], request_scope, signature)["content_sha256"] == artifact["content_sha256"]
     assert reader.delete_artifact(artifact["artifact_id"], request_scope, signature)["status"] == "deleted"
+
+
+def test_stale_temporary_payloads_are_swept_without_touching_fresh_writes(tmp_path):
+    now = [datetime(2026, 8, 14, 12, 0, tzinfo=timezone.utc)]
+    service = ParseOnlyService(physical_parser=physical_parser, clock=lambda: now[0], artifact_ttl=timedelta(seconds=10), store_dir=tmp_path)
+    stale_tmp = tmp_path / "pe-STALE.0123456789abcdef.tmp"
+    fresh_tmp = tmp_path / "pe-FRESH.0123456789abcdef.tmp"
+    stale_tmp.write_text("Patent reference D1", encoding="utf-8")
+    fresh_tmp.write_text("Patent reference D1", encoding="utf-8")
+    os.utime(stale_tmp, (now[0].timestamp() - 11, now[0].timestamp() - 11))
+    os.utime(fresh_tmp, (now[0].timestamp(), now[0].timestamp()))
+
+    create(service)
+
+    assert not stale_tmp.exists()
+    assert fresh_tmp.exists()
+
+
+def test_stale_temporary_payload_is_not_swept_while_a_writer_holds_its_lock(monkeypatch, tmp_path):
+    now = [datetime(2026, 8, 14, 12, 0, tzinfo=timezone.utc)]
+    service = ParseOnlyService(physical_parser=physical_parser, clock=lambda: now[0], artifact_ttl=timedelta(seconds=10), store_dir=tmp_path)
+    locked_tmp = tmp_path / "pe-LOCKED.0123456789abcdef.tmp"
+    locked_tmp.write_text("Patent reference D1", encoding="utf-8")
+    os.utime(locked_tmp, (now[0].timestamp() - 11, now[0].timestamp() - 11))
+    monkeypatch.setattr(service, "_temporary_file_is_locked", lambda _path: True)
+
+    create(service)
+
+    assert locked_tmp.exists()
+
+
+def test_failed_atomic_write_cleans_its_temporary_payload_and_uses_contract_error(monkeypatch, tmp_path):
+    service = ParseOnlyService(physical_parser=physical_parser, store_dir=tmp_path)
+
+    def fail_replace(*_args):
+        raise OSError("C:/private/parse-only-store is unavailable")
+
+    monkeypatch.setattr(parse_only_service_module.os, "replace", fail_replace)
+
+    with pytest.raises(ParseOnlyContractError) as error:
+        create(service)
+
+    assert error.value.code == "artifact_store_unavailable"
+    assert not list(tmp_path.glob("pe-*.tmp"))
+
+
+def test_store_initialization_and_read_failures_are_safe_contract_errors(monkeypatch, tmp_path):
+    def fail_mkdir(*_args, **_kwargs):
+        raise OSError("C:/private/parse-only-store cannot be created")
+
+    with monkeypatch.context() as scoped_monkeypatch:
+        scoped_monkeypatch.setattr(Path, "mkdir", fail_mkdir)
+        with pytest.raises(ParseOnlyContractError) as initialization_error:
+            ParseOnlyService(physical_parser=physical_parser, store_dir=tmp_path / "unavailable")
+    assert initialization_error.value.code == "artifact_store_unavailable"
+
+    service = ParseOnlyService(physical_parser=physical_parser, store_dir=tmp_path)
+    artifact = create(service)
+
+    def fail_read(*_args, **_kwargs):
+        raise OSError("C:/private/parse-only-store record cannot be read")
+
+    monkeypatch.setattr(Path, "read_text", fail_read)
+    with pytest.raises(ParseOnlyContractError) as read_error:
+        service.get_artifact(artifact["artifact_id"], scope(), sign_scope(canonical_json(scope())))
+    assert read_error.value.code == "artifact_store_unavailable"
+    assert "C:/private" not in str(read_error.value)
+
+
+def test_store_sweep_unlink_failures_are_safe_contract_errors(monkeypatch, tmp_path):
+    now = [datetime(2026, 8, 14, 12, 0, tzinfo=timezone.utc)]
+    service = ParseOnlyService(physical_parser=physical_parser, clock=lambda: now[0], artifact_ttl=timedelta(seconds=1), store_dir=tmp_path)
+    artifact = create(service)
+    service.delete_artifact(artifact["artifact_id"], scope(), sign_scope(canonical_json(scope())))
+    now[0] += timedelta(seconds=2)
+
+    def fail_unlink(*_args, **_kwargs):
+        raise OSError("C:/private/parse-only-store record cannot be removed")
+
+    monkeypatch.setattr(Path, "unlink", fail_unlink)
+    with pytest.raises(ParseOnlyContractError) as error:
+        create(service)
+    assert error.value.code == "artifact_store_unavailable"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX mode bits are not a Windows contract")
+def test_posix_store_and_artifact_files_are_private(tmp_path):
+    service = ParseOnlyService(physical_parser=physical_parser, store_dir=tmp_path / "private-store")
+    artifact = create(service)
+
+    assert stat.S_IMODE(service._store_dir.stat().st_mode) == 0o700
+    assert stat.S_IMODE((service._store_dir / f"{artifact['artifact_id']}.json").stat().st_mode) == 0o600
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX mode bits are not a Windows contract")
+def test_posix_temporary_artifact_file_is_private(monkeypatch, tmp_path):
+    service = ParseOnlyService(physical_parser=physical_parser, store_dir=tmp_path / "private-store")
+
+    def inspect_temporary_file(temporary_path, _destination_path):
+        assert stat.S_IMODE(temporary_path.stat().st_mode) == 0o600
+        raise OSError("replace failure")
+
+    monkeypatch.setattr(parse_only_service_module.os, "replace", inspect_temporary_file)
+    with pytest.raises(ParseOnlyContractError) as error:
+        create(service)
+
+    assert error.value.code == "artifact_store_unavailable"
+
+
+def test_windows_store_policy_does_not_assert_posix_modes(monkeypatch, tmp_path):
+    def unexpected_chmod(*_args, **_kwargs):
+        pytest.fail("Windows store policy must not assert POSIX modes")
+
+    monkeypatch.setattr(parse_only_service_module.os, "name", "nt")
+    monkeypatch.setattr(parse_only_service_module.os, "chmod", unexpected_chmod)
+    service = ParseOnlyService(physical_parser=physical_parser, store_dir=tmp_path)
+
+    assert create(service)["status"] == "succeeded"
+
+
+def test_posix_permission_hardening_failures_are_safe_contract_errors(monkeypatch, tmp_path):
+    def fail_chmod(*_args, **_kwargs):
+        raise OSError("C:/private/parse-only-store permissions cannot be hardened")
+
+    monkeypatch.setattr(parse_only_service_module.os, "name", "posix")
+    monkeypatch.setattr(parse_only_service_module.os, "chmod", fail_chmod)
+
+    with pytest.raises(ParseOnlyContractError) as error:
+        ParseOnlyService(physical_parser=physical_parser, store_dir=tmp_path / "private-store")
+
+    assert error.value.code == "artifact_store_unavailable"
 
 
 def test_preserved_pdf_work_directory_is_cleaned_when_extraction_fails(monkeypatch, tmp_path):

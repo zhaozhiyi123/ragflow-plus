@@ -15,6 +15,7 @@ except NameError:
 parse_only_service = ParseOnlyService()
 
 _ERRORS = {
+    "artifact_store_unavailable": (503, "Artifact storage is temporarily unavailable."),
     "artifact_expired": (404, "Artifact is unavailable."),
     "artifact_not_found": (404, "Artifact is unavailable."),
     "invalid_content_sha256": (400, "Invalid content hash."),
