@@ -12,7 +12,7 @@ except NameError:
     manager = Blueprint("parse_only", __name__)
 
 
-parse_only_service = ParseOnlyService()
+parse_only_service = None
 
 _ERRORS = {
     "artifact_store_unavailable": (503, "Artifact storage is temporarily unavailable."),
@@ -33,6 +33,13 @@ _ERRORS = {
 def _error(error: ParseOnlyContractError):
     status, message = _ERRORS.get(error.code, (400, "Invalid parse-only request."))
     return jsonify({"code": error.code, "message": message}), status
+
+
+def _service() -> ParseOnlyService:
+    global parse_only_service
+    if parse_only_service is None:
+        parse_only_service = ParseOnlyService()
+    return parse_only_service
 
 
 def _scope_from_header():
@@ -56,7 +63,7 @@ def create_parse_only_artifact(tenant_id):
             parse_scope = json.loads(request.form.get("parse_scope", ""))
         except json.JSONDecodeError as exc:
             raise ParseOnlyContractError("invalid_parse_scope") from exc
-        result = parse_only_service.create_artifact(
+        result = _service().create_artifact(
             filename=file_obj.filename,
             file_bytes=file_obj.read(),
             source_sha256=request.form.get("source_sha256", ""),
@@ -75,7 +82,7 @@ def create_parse_only_artifact(tenant_id):
 @token_required
 def download_parse_only_artifact(artifact_id, tenant_id):
     try:
-        return jsonify(parse_only_service.get_artifact(artifact_id, _scope_from_header(), request.headers.get("X-Parse-Scope-Signature", ""), tenant_id=tenant_id))
+        return jsonify(_service().get_artifact(artifact_id, _scope_from_header(), request.headers.get("X-Parse-Scope-Signature", ""), tenant_id=tenant_id))
     except ParseOnlyContractError as error:
         return _error(error)
 
@@ -84,6 +91,6 @@ def download_parse_only_artifact(artifact_id, tenant_id):
 @token_required
 def delete_parse_only_artifact(artifact_id, tenant_id):
     try:
-        return jsonify(parse_only_service.delete_artifact(artifact_id, _scope_from_header(), request.headers.get("X-Parse-Scope-Signature", ""), tenant_id=tenant_id))
+        return jsonify(_service().delete_artifact(artifact_id, _scope_from_header(), request.headers.get("X-Parse-Scope-Signature", ""), tenant_id=tenant_id))
     except ParseOnlyContractError as error:
         return _error(error)

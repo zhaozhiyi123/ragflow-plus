@@ -265,6 +265,30 @@ def test_stale_temporary_payload_is_not_swept_while_a_writer_holds_its_lock(monk
     assert locked_tmp.exists()
 
 
+@pytest.mark.skipif(os.name != "posix", reason="cross-worker advisory-lock race is verified on POSIX")
+def test_active_writer_lock_covers_the_replace_window(monkeypatch, tmp_path):
+    now = [datetime(2026, 8, 14, 12, 0, tzinfo=timezone.utc)]
+    writer = ParseOnlyService(physical_parser=physical_parser, clock=lambda: now[0], artifact_ttl=timedelta(seconds=1), store_dir=tmp_path)
+    sweeper = ParseOnlyService(physical_parser=physical_parser, clock=lambda: now[0], artifact_ttl=timedelta(seconds=1), store_dir=tmp_path)
+    replace = parse_only_service_module.os.replace
+    temporary_paths = []
+
+    def sweep_before_replace(temporary_path, destination_path, *args, **kwargs):
+        temporary_file = Path(temporary_path)
+        if not temporary_file.is_absolute():
+            temporary_file = tmp_path / temporary_file
+        os.utime(temporary_file, (now[0].timestamp() - 2, now[0].timestamp() - 2))
+        sweeper._sweep_expired()
+        temporary_paths.append(temporary_file)
+        return replace(temporary_path, destination_path, *args, **kwargs)
+
+    monkeypatch.setattr(parse_only_service_module.os, "replace", sweep_before_replace)
+
+    assert create(writer)["status"] == "succeeded"
+    assert len(temporary_paths) == 1
+    assert not temporary_paths[0].exists()
+
+
 def test_failed_atomic_write_cleans_its_temporary_payload_and_uses_contract_error(monkeypatch, tmp_path):
     service = ParseOnlyService(physical_parser=physical_parser, store_dir=tmp_path)
 
@@ -354,17 +378,47 @@ def test_windows_store_policy_does_not_assert_posix_modes(monkeypatch, tmp_path)
     assert create(service)["status"] == "succeeded"
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX hardening is verified on POSIX")
 def test_posix_permission_hardening_failures_are_safe_contract_errors(monkeypatch, tmp_path):
-    def fail_chmod(*_args, **_kwargs):
+    def fail_fchmod(*_args, **_kwargs):
         raise OSError("C:/private/parse-only-store permissions cannot be hardened")
 
-    monkeypatch.setattr(parse_only_service_module.os, "name", "posix")
-    monkeypatch.setattr(parse_only_service_module.os, "chmod", fail_chmod)
+    monkeypatch.setattr(parse_only_service_module.os, "fchmod", fail_fchmod)
 
     with pytest.raises(ParseOnlyContractError) as error:
         ParseOnlyService(physical_parser=physical_parser, store_dir=tmp_path / "private-store")
 
     assert error.value.code == "artifact_store_unavailable"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="symlink ownership protection is a POSIX contract")
+def test_posix_store_symlink_is_rejected_without_changing_target_mode(tmp_path):
+    target = tmp_path / "target-store"
+    target.mkdir(mode=0o755)
+    target.chmod(0o755)
+    store_link = tmp_path / "store-link"
+    store_link.symlink_to(target, target_is_directory=True)
+
+    with pytest.raises(ParseOnlyContractError) as error:
+        ParseOnlyService(physical_parser=physical_parser, store_dir=store_link)
+
+    assert error.value.code == "artifact_store_unavailable"
+    assert stat.S_IMODE(target.stat().st_mode) == 0o755
+
+
+@pytest.mark.skipif(os.name != "posix", reason="symlink ownership protection is a POSIX contract")
+def test_posix_store_path_replacement_is_rejected_before_subsequent_use(tmp_path):
+    store_dir = tmp_path / "store"
+    service = ParseOnlyService(physical_parser=physical_parser, store_dir=store_dir)
+    original_store = tmp_path / "original-store"
+    store_dir.rename(original_store)
+    store_dir.symlink_to(original_store, target_is_directory=True)
+
+    with pytest.raises(ParseOnlyContractError) as error:
+        create(service)
+
+    assert error.value.code == "artifact_store_unavailable"
+    assert not list(original_store.glob("pe-*.json"))
 
 
 def test_preserved_pdf_work_directory_is_cleaned_when_extraction_fails(monkeypatch, tmp_path):

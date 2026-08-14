@@ -11,6 +11,7 @@ import pytest
 from flask import Blueprint, Flask, jsonify, request
 
 from management.server.services.knowledgebases.parse_only_service import ParseOnlyContractError, ParseOnlyService, canonical_json, sign_scope
+from management.server.services.knowledgebases import parse_only_service as parse_only_service_module
 
 
 PDF_BYTES = b"%PDF-1.7\nreference patent D1\n%%EOF"
@@ -127,6 +128,43 @@ def test_artifact_store_failure_has_a_safe_stable_http_contract(client):
     client.parse_only_route.parse_only_service = UnavailableStore()
 
     response = post_artifact(client)
+
+    assert response.status_code == 503
+    assert response.get_json() == {"code": "artifact_store_unavailable", "message": "Artifact storage is temporarily unavailable."}
+
+
+def test_route_init_failure_is_deferred_to_a_safe_http_contract(monkeypatch):
+    monkeypatch.setenv("PATENT_AGENT_PARSE_SCOPE_SECRET", SECRET)
+    api_module = types.ModuleType("api")
+    api_module.__path__ = []
+    utils_module = types.ModuleType("api.utils")
+    api_utils_module = types.ModuleType("api.utils.api_utils")
+
+    def token_required(func):
+        @wraps(func)
+        def wrapped(*args, **kwargs):
+            return func(*args, tenant_id="tenant-demo", **kwargs)
+        return wrapped
+
+    class FailingStoreService:
+        def __init__(self):
+            raise ParseOnlyContractError("artifact_store_unavailable")
+
+    api_utils_module.token_required = token_required
+    monkeypatch.setitem(sys.modules, "api", api_module)
+    monkeypatch.setitem(sys.modules, "api.utils", utils_module)
+    monkeypatch.setitem(sys.modules, "api.utils.api_utils", api_utils_module)
+    monkeypatch.setattr(parse_only_service_module, "ParseOnlyService", FailingStoreService)
+    route_path = Path(__file__).resolve().parents[5] / "api" / "apps" / "sdk" / "parse_only.py"
+    spec = importlib.util.spec_from_file_location("parse_only_http_init_failure_route", route_path)
+    route_module = importlib.util.module_from_spec(spec)
+    route_module.manager = Blueprint("parse_only_http_init_failure", __name__)
+    monkeypatch.setitem(sys.modules, spec.name, route_module)
+    spec.loader.exec_module(route_module)
+    app = Flask(__name__)
+    app.register_blueprint(route_module.manager, url_prefix="/api/v1")
+
+    response = post_artifact(app.test_client())
 
     assert response.status_code == 503
     assert response.get_json() == {"code": "artifact_store_unavailable", "message": "Artifact storage is temporarily unavailable."}

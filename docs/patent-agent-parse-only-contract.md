@@ -18,10 +18,12 @@ Successful creation returns HTTP 201 and includes `status`, server-generated `ar
 
 `content_sha256` covers only canonical content. `envelope_sha256` covers the envelope and is expected to change when creation time changes. Artifacts use a shared TTL-backed store for 15 minutes; object keys are server-generated and never exposed. `PATENT_AGENT_PARSE_ONLY_STORE_DIR` may select the shared worker-visible store directory. Stale atomic-write `pe-*.tmp` files are swept after the same TTL boundary; an active writer holds a filesystem lock so its temporary payload is not swept.
 
-On Linux/POSIX, the service requires the store directory to be owned by the service identity with mode `0700`, and artifact and temporary files with mode `0600`; it fails closed with `artifact_store_unavailable` if that hardening cannot be applied or verified. A custom shared mount must be mounted so that the service identity owns the directory and its ACL permits only the service identity (and no host users, other tenants, or unrelated workers) to read it. On Windows, POSIX modes are not asserted; deployment must instead provision an equivalent private NTFS/share ACL for the service identity and all participating workers.
+On Linux/POSIX, the service requires the store directory to be a non-symlink directory owned by the service identity with mode `0700`, and artifact and temporary files with mode `0600`; it pins and revalidates the directory descriptor and uses no-follow, descriptor-relative file operations. It fails closed with `artifact_store_unavailable` if that validation or hardening cannot be applied. A custom shared mount must be mounted so that the configured path itself is a non-symlink directory owned by the service identity and its ACL permits only the service identity (and no host users, other tenants, or unrelated workers) to read it. On Windows, POSIX modes are not asserted; deployment must instead provision an equivalent private NTFS/share ACL for the service identity and all participating workers.
 
 ## Security and errors
 
 Scope signatures and scope JSON are adapter-only inputs. They are not returned in artifacts. Invalid requests return a stable `code` and safe `message`; local paths, stack traces, and MinerU temporary paths are never returned.
 
 Shared artifact-store failures return `artifact_store_unavailable` with HTTP 503 and `Artifact storage is temporarily unavailable.` (`解析产物存储暂不可用。`).
+
+The SDK route initializes the store lazily, so a store initialization failure does not prevent application startup and is returned through the same HTTP 503 contract.

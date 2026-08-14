@@ -136,10 +136,13 @@ class ParseOnlyService:
         self._physical_parser = physical_parser or self._parse_pdf_physical
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._artifact_ttl = artifact_ttl
+        self._store_dir_fd: int | None = None
         try:
             configured_dir = store_dir or os.environ.get("PATENT_AGENT_PARSE_ONLY_STORE_DIR")
             self._store_dir = Path(configured_dir or Path(tempfile.gettempdir()) / "ragflow-plus-parse-only")
             self._store_dir.mkdir(parents=True, exist_ok=True)
+            if os.name == "posix":
+                self._store_dir_fd = self._open_private_directory()
             self._harden_directory()
         except ParseOnlyContractError:
             raise
@@ -268,8 +271,8 @@ class ParseOnlyService:
     def _sweep_expired(self) -> None:
         now = self._clock()
         try:
-            artifact_paths = list(self._store_dir.glob("pe-*.json"))
-            temporary_paths = list(self._store_dir.glob("pe-*.tmp"))
+            artifact_paths = self._store_paths(".json")
+            temporary_paths = self._store_paths(".tmp")
         except OSError as exc:
             raise self._store_error(exc) from exc
         try:
@@ -308,6 +311,10 @@ class ParseOnlyService:
 
     def _read_record_path(self, path: Path) -> dict[str, Any] | None:
         try:
+            if os.name == "posix":
+                descriptor = self._open_store_file(path.name, os.O_RDONLY)
+                with os.fdopen(descriptor, "r", encoding="utf-8") as record_file:
+                    return json.load(record_file)
             return json.loads(path.read_text(encoding="utf-8"))
         except FileNotFoundError:
             return None
@@ -320,9 +327,14 @@ class ParseOnlyService:
             raise ParseOnlyContractError("artifact_not_found")
         temporary_path = path.with_suffix(f".{uuid.uuid4().hex}.tmp")
         replaced = False
+        descriptor = None
         try:
-            self._write_temporary_record(temporary_path, canonical_json(artifact))
-            os.replace(temporary_path, path)
+            descriptor = self._write_temporary_record(temporary_path, canonical_json(artifact))
+            if os.name != "posix":
+                self._unlock_temporary_file(descriptor)
+                os.close(descriptor)
+                descriptor = None
+            self._replace_record(temporary_path, path)
             replaced = True
             self._harden_file(path)
         except ParseOnlyContractError:
@@ -334,33 +346,43 @@ class ParseOnlyService:
                 self._unlink_path(path)
             raise self._store_error(exc) from exc
         finally:
+            if descriptor is not None:
+                try:
+                    self._unlock_temporary_file(descriptor)
+                finally:
+                    os.close(descriptor)
             if not replaced:
                 self._unlink_path(temporary_path)
 
-    def _write_temporary_record(self, temporary_path: Path, payload: bytes) -> None:
+    def _write_temporary_record(self, temporary_path: Path, payload: bytes) -> int:
         descriptor = None
+        locked = False
         try:
-            descriptor = os.open(temporary_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            descriptor = self._open_store_file(temporary_path.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             os.write(descriptor, b"\0")
             os.lseek(descriptor, 0, os.SEEK_SET)
             self._lock_temporary_file(descriptor)
+            locked = True
             os.lseek(descriptor, 0, os.SEEK_SET)
             with os.fdopen(descriptor, "wb", closefd=False) as temporary_file:
                 temporary_file.write(payload)
                 temporary_file.flush()
                 os.fsync(temporary_file.fileno())
             self._harden_file(temporary_path)
-        finally:
+            return descriptor
+        except Exception:
             if descriptor is not None:
                 try:
-                    self._unlock_temporary_file(descriptor)
+                    if locked:
+                        self._unlock_temporary_file(descriptor)
                 finally:
                     os.close(descriptor)
+            raise
 
     def _sweep_stale_temporary_files(self, temporary_paths: list[Path], now: datetime) -> None:
         for path in temporary_paths:
             try:
-                modified_at = datetime.fromtimestamp(path.stat().st_mtime, timezone.utc)
+                modified_at = datetime.fromtimestamp(self._store_stat(path).st_mtime, timezone.utc)
             except FileNotFoundError:
                 continue
             except OSError as exc:
@@ -395,7 +417,7 @@ class ParseOnlyService:
     def _temporary_file_is_locked(self, path: Path) -> bool:
         descriptor = None
         try:
-            descriptor = os.open(path, os.O_RDONLY)
+            descriptor = self._open_store_file(path.name, os.O_RDONLY)
             if os.name == "posix":
                 import fcntl
 
@@ -422,25 +444,106 @@ class ParseOnlyService:
                 os.close(descriptor)
 
     def _harden_directory(self) -> None:
-        self._harden_path(self._store_dir, 0o700)
-
-    def _harden_file(self, path: Path) -> None:
-        self._harden_path(path, 0o600)
-
-    @staticmethod
-    def _harden_path(path: Path, mode: int) -> None:
         if os.name != "posix":
             return
+        self._validate_store_directory(require_private=False)
         try:
-            os.chmod(path, mode)
-            metadata = path.stat()
-            if stat.S_IMODE(metadata.st_mode) != mode or (hasattr(os, "getuid") and metadata.st_uid != os.getuid()):
-                raise OSError("private artifact storage permissions are unavailable")
+            os.fchmod(self._store_dir_fd, 0o700)
+            self._verify_private_metadata(os.fstat(self._store_dir_fd), 0o700)
         except OSError as exc:
             raise ParseOnlyContractError(ARTIFACT_STORE_UNAVAILABLE) from exc
 
+    def _harden_file(self, path: Path) -> None:
+        if os.name != "posix":
+            return
+        descriptor = None
+        try:
+            descriptor = self._open_store_file(path.name, os.O_RDONLY)
+            os.fchmod(descriptor, 0o600)
+            self._verify_private_metadata(os.fstat(descriptor), 0o600)
+        except OSError as exc:
+            raise ParseOnlyContractError(ARTIFACT_STORE_UNAVAILABLE) from exc
+        finally:
+            if descriptor is not None:
+                os.close(descriptor)
+
+    def _open_private_directory(self) -> int:
+        try:
+            metadata = os.lstat(self._store_dir)
+            self._verify_store_directory(metadata)
+            flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+            descriptor = os.open(self._store_dir, flags)
+            try:
+                opened_metadata = os.fstat(descriptor)
+                self._verify_store_directory(opened_metadata)
+                if (metadata.st_dev, metadata.st_ino) != (opened_metadata.st_dev, opened_metadata.st_ino):
+                    raise OSError("private artifact storage changed during initialization")
+                return descriptor
+            except Exception:
+                os.close(descriptor)
+                raise
+        except OSError as exc:
+            raise ParseOnlyContractError(ARTIFACT_STORE_UNAVAILABLE) from exc
+
+    def _validate_store_directory(self, require_private: bool = True) -> None:
+        if os.name != "posix":
+            return
+        try:
+            path_metadata = os.lstat(self._store_dir)
+            self._verify_store_directory(path_metadata)
+            descriptor_metadata = os.fstat(self._store_dir_fd)
+            self._verify_store_directory(descriptor_metadata)
+            if (path_metadata.st_dev, path_metadata.st_ino) != (descriptor_metadata.st_dev, descriptor_metadata.st_ino):
+                raise OSError("private artifact storage path changed")
+            if require_private:
+                self._verify_private_metadata(descriptor_metadata, 0o700)
+        except OSError as exc:
+            raise ParseOnlyContractError(ARTIFACT_STORE_UNAVAILABLE) from exc
+
+    @staticmethod
+    def _verify_store_directory(metadata: os.stat_result) -> None:
+        if not stat.S_ISDIR(metadata.st_mode) or stat.S_ISLNK(metadata.st_mode) or (hasattr(os, "getuid") and metadata.st_uid != os.getuid()):
+            raise OSError("private artifact storage directory is unavailable")
+
+    @staticmethod
+    def _verify_private_metadata(metadata: os.stat_result, mode: int) -> None:
+        if stat.S_IMODE(metadata.st_mode) != mode or (hasattr(os, "getuid") and metadata.st_uid != os.getuid()):
+            raise OSError("private artifact storage permissions are unavailable")
+
+    def _store_paths(self, suffix: str) -> list[Path]:
+        self._validate_store_directory()
+        if os.name == "posix":
+            try:
+                return [self._store_dir / name for name in os.listdir(self._store_dir_fd) if name.startswith("pe-") and name.endswith(suffix)]
+            except OSError as exc:
+                raise self._store_error(exc) from exc
+        return list(self._store_dir.glob(f"pe-*{suffix}"))
+
+    def _store_stat(self, path: Path) -> os.stat_result:
+        self._validate_store_directory()
+        if os.name == "posix":
+            return os.stat(path.name, dir_fd=self._store_dir_fd, follow_symlinks=False)
+        return path.stat()
+
+    def _open_store_file(self, name: str, flags: int, mode: int = 0o600) -> int:
+        self._validate_store_directory()
+        if os.name == "posix":
+            return os.open(name, flags | os.O_NOFOLLOW, mode, dir_fd=self._store_dir_fd)
+        return os.open(self._store_dir / name, flags, mode)
+
+    def _replace_record(self, temporary_path: Path, path: Path) -> None:
+        self._validate_store_directory()
+        if os.name == "posix":
+            os.replace(temporary_path.name, path.name, src_dir_fd=self._store_dir_fd, dst_dir_fd=self._store_dir_fd)
+            return
+        os.replace(temporary_path, path)
+
     def _unlink_path(self, path: Path) -> None:
         try:
+            self._validate_store_directory()
+            if os.name == "posix":
+                os.unlink(path.name, dir_fd=self._store_dir_fd)
+                return
             path.unlink(missing_ok=True)
         except FileNotFoundError:
             return
