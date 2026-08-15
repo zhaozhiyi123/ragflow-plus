@@ -415,7 +415,7 @@ class ParseOnlyService:
         expires_at = created_at + self._artifact_ttl
         artifact = {
             "lifecycle": "active",
-            "object_key": f"parse-only/{int(expires_at.timestamp())}/{artifact_id}-{uuid.uuid4().hex}.json",
+            "object_key": f"parse-only/{math.ceil(expires_at.timestamp())}/{artifact_id}-{uuid.uuid4().hex}.json",
             "scope_sha256": scope_sha256,
             "envelope": _model_dump(envelope),
             "envelope_sha256": _sha256(canonical_json(envelope)),
@@ -540,15 +540,28 @@ class ParseOnlyService:
         if self._distributed_store:
             with self._metadata_store.lock(artifact_id):
                 existing = self._metadata_store.get(artifact_id)
-                object_key = existing.get("object_key") if existing else None
-                pending = {
-                    "lifecycle": lifecycle,
-                    "scope_sha256": scope_sha256,
-                    "tombstone_expires_at": _isoformat(expires_at),
-                    "cleanup_pending": bool(object_key),
-                    "object_key": object_key,
-                }
-                self._metadata_store.put_and_schedule(artifact_id, pending, None, self._clock())
+                if existing is None:
+                    return
+                if not hmac.compare_digest(existing.get("scope_sha256", ""), scope_sha256):
+                    raise ParseOnlyContractError("scope_mismatch")
+                current_lifecycle = existing.get("lifecycle")
+                if current_lifecycle != "active":
+                    if lifecycle == "deleted" and current_lifecycle == "expired":
+                        raise ParseOnlyContractError("artifact_expired")
+                    if current_lifecycle != lifecycle:
+                        return
+                    pending = existing
+                else:
+                    object_key = existing.get("object_key")
+                    pending = {
+                        "lifecycle": lifecycle,
+                        "scope_sha256": scope_sha256,
+                        "tombstone_expires_at": _isoformat(expires_at),
+                        "cleanup_pending": bool(object_key),
+                        "object_key": object_key,
+                    }
+                    self._metadata_store.put_and_schedule(artifact_id, pending, None, self._clock())
+                object_key = pending.get("object_key")
             if object_key:
                 self._complete_tombstone_cleanup(artifact_id, pending)
             return

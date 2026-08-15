@@ -381,6 +381,57 @@ def test_expiry_encoded_object_key_cleans_orphan_after_metadata_loss():
     assert artifact["artifact_id"] not in metadata_store.expiries
 
 
+def test_expiry_encoded_object_key_rounds_up_and_never_removes_live_payload():
+    now = [datetime(2026, 8, 15, 9, 0, 0, 100000, tzinfo=timezone.utc)]
+    object_storage = FakeObjectStorage()
+    metadata_store = FakeMetadataStore()
+    service = ParseOnlyService(
+        physical_parser=physical_parser,
+        object_storage=object_storage,
+        metadata_store=metadata_store,
+        clock=lambda: now[0],
+        artifact_ttl=timedelta(milliseconds=800),
+    )
+    artifact = create(service)
+    metadata_store.records.pop(artifact["artifact_id"])
+    now[0] = datetime(2026, 8, 15, 9, 0, 0, 500000, tzinfo=timezone.utc)
+
+    service._sweep_expired()
+
+    assert object_storage.objects
+
+
+def test_stale_delete_cannot_overwrite_concurrent_expired_transition():
+    object_storage = FakeObjectStorage()
+    metadata_store = FakeMetadataStore()
+    service = ParseOnlyService(physical_parser=physical_parser, object_storage=object_storage, metadata_store=metadata_store)
+    artifact = create(service)
+    active = metadata_store.get(artifact["artifact_id"])
+    expired = {
+        "lifecycle": "expired",
+        "scope_sha256": active["scope_sha256"],
+        "tombstone_expires_at": active["expires_at"],
+        "cleanup_pending": False,
+    }
+    metadata_store.put_and_schedule(
+        artifact["artifact_id"],
+        expired,
+        60,
+        datetime.now(timezone.utc) + timedelta(minutes=1),
+    )
+
+    with pytest.raises(ParseOnlyContractError) as error:
+        service._write_tombstone(
+            artifact["artifact_id"],
+            active["scope_sha256"],
+            "deleted",
+            datetime.now(timezone.utc) + timedelta(minutes=1),
+        )
+
+    assert error.value.code == "artifact_expired"
+    assert metadata_store.get(artifact["artifact_id"])["lifecycle"] == "expired"
+
+
 def test_distributed_backend_init_failures_are_safe_contract_errors(monkeypatch):
     monkeypatch.setattr(parse_only_service_module, "_default_object_storage", lambda: (_ for _ in ()).throw(RuntimeError("backend init failed")))
 
