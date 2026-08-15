@@ -238,8 +238,8 @@ class RedisParseOnlyMetadataStore:
             if acquired:
                 try:
                     lock.release()
-                except Exception:
-                    logging.exception("Failed to release parse-only metadata lock")
+                except Exception as exc:
+                    raise ParseOnlyContractError(ARTIFACT_STORE_UNAVAILABLE) from exc
 
     def get(self, artifact_id: str) -> dict[str, Any] | None:
         try:

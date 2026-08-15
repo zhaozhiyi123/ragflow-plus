@@ -488,6 +488,27 @@ def test_redis_metadata_and_expiry_queue_are_written_in_one_transaction():
     assert operations[1][2]["ex"] is None
 
 
+def test_redis_lock_release_failure_is_fail_closed():
+    class Lock:
+        def acquire(self):
+            return True
+
+        def release(self):
+            raise OSError("Redis unavailable during unlock")
+
+    class Redis:
+        def lock(self, *_args, **_kwargs):
+            return Lock()
+
+    store = RedisParseOnlyMetadataStore(Redis())
+
+    with pytest.raises(ParseOnlyContractError) as error:
+        with store.lock("pe-TEST"):
+            pass
+
+    assert error.value.code == "artifact_store_unavailable"
+
+
 def test_idle_janitor_removes_expired_object_and_keeps_scope_bound_tombstone():
     now = [datetime(2026, 8, 15, 9, 0, tzinfo=timezone.utc)]
     object_storage = FakeObjectStorage()
