@@ -3,6 +3,7 @@ import importlib.util
 import io
 import json
 import sys
+import threading
 import types
 from functools import wraps
 from pathlib import Path
@@ -168,3 +169,30 @@ def test_route_init_failure_is_deferred_to_a_safe_http_contract(monkeypatch):
 
     assert response.status_code == 503
     assert response.get_json() == {"code": "artifact_store_unavailable", "message": "Artifact storage is temporarily unavailable."}
+
+
+def test_lazy_service_initialization_is_singleton_under_concurrent_first_requests(client, monkeypatch):
+    route = client.parse_only_route
+    created = []
+    registered = []
+
+    class Service:
+        def __init__(self, **_kwargs):
+            created.append(self)
+
+        def stop_janitor(self):
+            pass
+
+    route.parse_only_service = None
+    monkeypatch.setattr(route, "ParseOnlyService", Service)
+    monkeypatch.setattr(route.atexit, "register", lambda callback: registered.append(callback))
+    results = []
+    threads = [threading.Thread(target=lambda: results.append(route._service())) for _ in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert len(created) == 1
+    assert results == [created[0]] * 8
+    assert registered == [created[0].stop_janitor]

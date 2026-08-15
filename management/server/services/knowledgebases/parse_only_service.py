@@ -9,8 +9,9 @@ import os
 import stat
 import threading
 import uuid
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from io import BytesIO
 from pathlib import Path
 from typing import Any, Callable, Literal
 
@@ -126,10 +127,81 @@ def sign_scope(canonical_scope: bytes, secret: bytes | None = None) -> str:
     return "hmac-sha256=" + hmac.new(secret, canonical_scope, hashlib.sha256).hexdigest()
 
 
-def _default_object_storage():
-    from rag.utils.storage_factory import STORAGE_IMPL
+class StrictMinioParseOnlyObjectStorage:
+    """Fail-closed MinIO operations for confidential short-lived artifacts."""
 
-    return STORAGE_IMPL
+    def __init__(self, client=None):
+        if client is None:
+            from rag.utils.storage_factory import STORAGE_IMPL, STORAGE_IMPL_TYPE
+
+            if STORAGE_IMPL_TYPE != "MINIO" or getattr(STORAGE_IMPL, "conn", None) is None:
+                raise ParseOnlyContractError(ARTIFACT_STORE_UNAVAILABLE)
+            client = STORAGE_IMPL.conn
+        self._client = client
+
+    def put(self, bucket: str, object_key: str, payload: bytes) -> None:
+        if not self._client.bucket_exists(bucket):
+            self._client.make_bucket(bucket)
+        self._client.put_object(bucket, object_key, BytesIO(payload), len(payload), content_type="application/json")
+
+    def get(self, bucket: str, object_key: str) -> bytes | None:
+        try:
+            response = self._client.get_object(bucket, object_key)
+        except Exception as exc:
+            if self._is_missing(exc):
+                return None
+            raise
+        try:
+            return response.read()
+        finally:
+            response.close()
+            release = getattr(response, "release_conn", None)
+            if release:
+                release()
+
+    def rm(self, bucket: str, object_key: str) -> None:
+        self._client.remove_object(bucket, object_key)
+
+    def obj_exist(self, bucket: str, object_key: str) -> bool:
+        try:
+            self._client.stat_object(bucket, object_key)
+            return True
+        except Exception as exc:
+            if self._is_missing(exc):
+                return False
+            raise
+
+    def expired_keys(self, bucket: str, now: datetime) -> list[str]:
+        try:
+            if not self._client.bucket_exists(bucket):
+                return []
+            keys = []
+            for item in self._client.list_objects(bucket, prefix="parse-only/", recursive=True):
+                object_key = item.object_name
+                expires_at = _expiry_from_object_key(object_key)
+                if expires_at is not None and expires_at <= now:
+                    keys.append(object_key)
+            return keys
+        except Exception:
+            raise
+
+    @staticmethod
+    def _is_missing(exc: Exception) -> bool:
+        return getattr(exc, "code", None) in {"NoSuchKey", "NoSuchBucket", "ResourceNotFound", "NoSuchObject"}
+
+
+def _expiry_from_object_key(object_key: str) -> datetime | None:
+    parts = object_key.split("/")
+    if len(parts) != 3 or parts[0] != "parse-only":
+        return None
+    try:
+        return datetime.fromtimestamp(int(parts[1]), timezone.utc)
+    except (OverflowError, ValueError):
+        return None
+
+
+def _default_object_storage():
+    return StrictMinioParseOnlyObjectStorage()
 
 
 class RedisParseOnlyMetadataStore:
@@ -183,27 +255,24 @@ class RedisParseOnlyMetadataStore:
         except Exception as exc:
             raise ParseOnlyContractError(ARTIFACT_STORE_UNAVAILABLE) from exc
 
-    def put(self, artifact_id: str, record: dict[str, Any], retention_seconds: int) -> None:
+    def put_and_schedule(self, artifact_id: str, record: dict[str, Any], retention_seconds: int | None, due_at: datetime) -> None:
         try:
-            result = self._redis.set(
-                self._record_key(artifact_id),
-                canonical_json(record),
-                ex=max(1, int(retention_seconds)),
-            )
-            if not result:
+            pipeline = self._redis.pipeline(transaction=True)
+            expiry = None if retention_seconds is None else max(1, int(retention_seconds))
+            pipeline.set(self._record_key(artifact_id), canonical_json(record), ex=expiry)
+            pipeline.zadd(self._expiry_key, {artifact_id: due_at.timestamp()})
+            results = pipeline.execute()
+            if not results or not results[0]:
                 raise RuntimeError("metadata write failed")
         except Exception as exc:
             raise ParseOnlyContractError(ARTIFACT_STORE_UNAVAILABLE) from exc
 
-    def delete(self, artifact_id: str) -> None:
+    def delete_and_unschedule(self, artifact_id: str) -> None:
         try:
-            self._redis.delete(self._record_key(artifact_id))
-        except Exception as exc:
-            raise ParseOnlyContractError(ARTIFACT_STORE_UNAVAILABLE) from exc
-
-    def schedule(self, artifact_id: str, due_at: datetime) -> None:
-        try:
-            self._redis.zadd(self._expiry_key, {artifact_id: due_at.timestamp()})
+            pipeline = self._redis.pipeline(transaction=True)
+            pipeline.delete(self._record_key(artifact_id))
+            pipeline.zrem(self._expiry_key, artifact_id)
+            pipeline.execute()
         except Exception as exc:
             raise ParseOnlyContractError(ARTIFACT_STORE_UNAVAILABLE) from exc
 
@@ -267,7 +336,7 @@ class ParseOnlyService:
                 self._harden_directory()
         except ParseOnlyContractError:
             raise
-        except OSError as exc:
+        except Exception as exc:
             raise self._store_error(exc) from exc
 
     @staticmethod
@@ -346,7 +415,7 @@ class ParseOnlyService:
         expires_at = created_at + self._artifact_ttl
         artifact = {
             "lifecycle": "active",
-            "object_key": f"parse-only/{uuid.uuid4().hex}",
+            "object_key": f"parse-only/{int(expires_at.timestamp())}/{artifact_id}-{uuid.uuid4().hex}.json",
             "scope_sha256": scope_sha256,
             "envelope": _model_dump(envelope),
             "envelope_sha256": _sha256(canonical_json(envelope)),
@@ -364,21 +433,19 @@ class ParseOnlyService:
     def delete_artifact(self, artifact_id: str, parse_scope: dict[str, Any], scope_signature: str, tenant_id: str | None = None) -> dict[str, str]:
         self._sweep_expired()
         _, scope_sha256 = self._validate_scope(parse_scope, scope_signature, tenant_id)
-        lock = self._metadata_store.lock(artifact_id) if self._distributed_store else nullcontext()
-        with lock:
-            artifact = self._read_record(artifact_id)
-            if artifact is not None:
-                try:
-                    if not hmac.compare_digest(artifact["scope_sha256"], scope_sha256):
-                        raise ParseOnlyContractError("scope_mismatch")
-                    if artifact["lifecycle"] == "expired":
-                        raise ParseOnlyContractError("artifact_expired")
-                    if artifact["lifecycle"] == "active":
-                        self._write_tombstone(artifact_id, artifact["scope_sha256"], "deleted", self._parse_datetime(artifact["expires_at"]))
-                except ParseOnlyContractError:
-                    raise
-                except (KeyError, TypeError, ValueError) as exc:
-                    raise self._store_error(exc) from exc
+        artifact = self._read_record(artifact_id)
+        if artifact is not None:
+            try:
+                if not hmac.compare_digest(artifact["scope_sha256"], scope_sha256):
+                    raise ParseOnlyContractError("scope_mismatch")
+                if artifact["lifecycle"] == "expired":
+                    raise ParseOnlyContractError("artifact_expired")
+                if artifact["lifecycle"] == "active":
+                    self._write_tombstone(artifact_id, artifact["scope_sha256"], "deleted", self._parse_datetime(artifact["expires_at"]))
+            except ParseOnlyContractError:
+                raise
+            except (KeyError, TypeError, ValueError) as exc:
+                raise self._store_error(exc) from exc
         return {"status": "deleted", "artifact_id": artifact_id}
 
     def _validate_scope(self, parse_scope: dict[str, Any], scope_signature: str, tenant_id: str | None) -> tuple[ParseRequestScope, str]:
@@ -438,28 +505,53 @@ class ParseOnlyService:
             raise self._store_error(exc) from exc
 
     def _sweep_distributed_expired(self, now: datetime) -> None:
+        metadata_error = None
         try:
             for artifact_id in self._metadata_store.due(now):
-                with self._metadata_store.lock(artifact_id):
-                    artifact = self._metadata_store.get(artifact_id)
-                    if artifact is None:
-                        self._metadata_store.unschedule(artifact_id)
-                        continue
-                    if artifact["lifecycle"] == "active" and now >= self._parse_datetime(artifact["expires_at"]):
-                        self._write_tombstone(artifact_id, artifact["scope_sha256"], "expired", now + self._artifact_ttl)
-                    elif artifact["lifecycle"] != "active" and now >= self._parse_datetime(artifact["tombstone_expires_at"]):
-                        self._metadata_store.delete(artifact_id)
-                        self._metadata_store.unschedule(artifact_id)
-        except ParseOnlyContractError:
-            raise
+                artifact = self._metadata_store.get(artifact_id)
+                if artifact is None:
+                    self._metadata_store.unschedule(artifact_id)
+                    continue
+                if artifact["lifecycle"] == "active" and now >= self._parse_datetime(artifact["expires_at"]):
+                    self._write_tombstone(artifact_id, artifact["scope_sha256"], "expired", now + self._artifact_ttl)
+                elif artifact.get("cleanup_pending") and artifact.get("object_key"):
+                    self._complete_tombstone_cleanup(artifact_id, artifact)
+                elif artifact["lifecycle"] != "active" and now >= self._parse_datetime(artifact["tombstone_expires_at"]):
+                    self._metadata_store.delete_and_unschedule(artifact_id)
+        except ParseOnlyContractError as exc:
+            metadata_error = exc
         except (KeyError, TypeError, ValueError) as exc:
-            raise self._store_error(exc) from exc
+            metadata_error = self._store_error(exc)
+
+        object_error = None
+        try:
+            for object_key in self._object_storage.expired_keys(self._object_bucket, now):
+                self._remove_object(object_key)
+        except ParseOnlyContractError as exc:
+            object_error = exc
+        except Exception as exc:
+            object_error = self._store_error(exc)
+        if metadata_error is not None:
+            raise metadata_error
+        if object_error is not None:
+            raise object_error
 
     def _write_tombstone(self, artifact_id: str, scope_sha256: str, lifecycle: str, expires_at: datetime) -> None:
         if self._distributed_store:
-            existing = self._metadata_store.get(artifact_id)
-            if existing and existing.get("object_key"):
-                self._remove_object(existing["object_key"])
+            with self._metadata_store.lock(artifact_id):
+                existing = self._metadata_store.get(artifact_id)
+                object_key = existing.get("object_key") if existing else None
+                pending = {
+                    "lifecycle": lifecycle,
+                    "scope_sha256": scope_sha256,
+                    "tombstone_expires_at": _isoformat(expires_at),
+                    "cleanup_pending": bool(object_key),
+                    "object_key": object_key,
+                }
+                self._metadata_store.put_and_schedule(artifact_id, pending, None, self._clock())
+            if object_key:
+                self._complete_tombstone_cleanup(artifact_id, pending)
+            return
         self._write_record(
             artifact_id,
             {
@@ -468,6 +560,25 @@ class ParseOnlyService:
                 "tombstone_expires_at": _isoformat(expires_at),
             },
         )
+
+    def _complete_tombstone_cleanup(self, artifact_id: str, artifact: dict[str, Any]) -> None:
+        object_key = artifact.get("object_key")
+        if object_key:
+            self._remove_object(object_key)
+        with self._metadata_store.lock(artifact_id):
+            current = self._metadata_store.get(artifact_id)
+            if current is None or not current.get("cleanup_pending") or current.get("object_key") != object_key:
+                return
+            final = dict(current)
+            final["cleanup_pending"] = False
+            final.pop("object_key", None)
+            due_at = self._parse_datetime(final["tombstone_expires_at"])
+            self._metadata_store.put_and_schedule(
+                artifact_id,
+                final,
+                max(1, int(self._artifact_ttl.total_seconds() * 2)),
+                due_at,
+            )
 
     def _record_path(self, artifact_id: str) -> Path | None:
         if not artifact_id.startswith("pe-") or not all(char.isalnum() or char == "-" for char in artifact_id):
@@ -564,13 +675,14 @@ class ParseOnlyService:
                 object_written = True
                 record["object_sha256"] = _sha256(payload)
             due_at = self._parse_datetime(record.get("expires_at") or record["tombstone_expires_at"])
-            retention_seconds = max(1, int(self._artifact_ttl.total_seconds() * 2))
             try:
-                self._metadata_store.put(artifact_id, record, retention_seconds)
-                self._metadata_store.schedule(artifact_id, due_at)
+                self._metadata_store.put_and_schedule(artifact_id, record, None, due_at)
             except Exception:
                 if object_written:
-                    self._remove_object(object_key)
+                    try:
+                        self._remove_object(object_key)
+                    except ParseOnlyContractError:
+                        logging.exception("Failed to roll back orphaned parse-only object; expiry-key janitor will retry")
                 raise
         except ParseOnlyContractError:
             raise

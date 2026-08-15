@@ -1,4 +1,6 @@
+import atexit
 import json
+import threading
 
 from flask import Blueprint, jsonify, request
 
@@ -13,6 +15,7 @@ except NameError:
 
 
 parse_only_service = None
+_parse_only_service_lock = threading.Lock()
 
 _ERRORS = {
     "artifact_store_unavailable": (503, "Artifact storage is temporarily unavailable."),
@@ -38,7 +41,11 @@ def _error(error: ParseOnlyContractError):
 def _service() -> ParseOnlyService:
     global parse_only_service
     if parse_only_service is None:
-        parse_only_service = ParseOnlyService(start_janitor=True)
+        with _parse_only_service_lock:
+            if parse_only_service is None:
+                service = ParseOnlyService(start_janitor=True)
+                atexit.register(service.stop_janitor)
+                parse_only_service = service
     return parse_only_service
 
 

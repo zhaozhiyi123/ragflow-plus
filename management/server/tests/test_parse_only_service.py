@@ -20,6 +20,8 @@ from management.server.services.knowledgebases.parse_only_service import (
     PhysicalExtractionContent,
     PhysicalExtractionEnvelope,
     ParseRequestScope,
+    RedisParseOnlyMetadataStore,
+    StrictMinioParseOnlyObjectStorage,
     canonical_json,
     sign_scope,
 )
@@ -58,6 +60,7 @@ class FakeObjectStorage:
         self.objects = {}
         self.puts = []
         self.removals = []
+        self.fail_remove = False
         self._lock = threading.Lock()
 
     def put(self, bucket, object_key, payload):
@@ -72,6 +75,8 @@ class FakeObjectStorage:
 
     def rm(self, bucket, object_key):
         with self._lock:
+            if self.fail_remove:
+                raise OSError("object storage delete failed")
             self.objects.pop((bucket, object_key), None)
             self.removals.append((bucket, object_key))
 
@@ -79,11 +84,21 @@ class FakeObjectStorage:
         with self._lock:
             return (bucket, object_key) in self.objects
 
+    def expired_keys(self, bucket, now):
+        with self._lock:
+            result = []
+            for stored_bucket, object_key in self.objects:
+                parts = object_key.split("/")
+                if stored_bucket == bucket and len(parts) == 3 and datetime.fromtimestamp(int(parts[1]), timezone.utc) <= now:
+                    result.append(object_key)
+            return result
+
 
 class FakeMetadataStore:
     def __init__(self):
         self.records = {}
         self.expiries = {}
+        self.retentions = {}
         self._lock = threading.RLock()
 
     @contextmanager
@@ -96,18 +111,17 @@ class FakeMetadataStore:
             value = self.records.get(artifact_id)
             return json.loads(json.dumps(value)) if value is not None else None
 
-    def put(self, artifact_id, record, retention_seconds):
-        del retention_seconds
+    def put_and_schedule(self, artifact_id, record, retention_seconds, due_at):
         with self._lock:
             self.records[artifact_id] = json.loads(json.dumps(record))
+            self.retentions[artifact_id] = retention_seconds
+            self.expiries[artifact_id] = due_at
 
-    def delete(self, artifact_id):
+    def delete_and_unschedule(self, artifact_id):
         with self._lock:
             self.records.pop(artifact_id, None)
-
-    def schedule(self, artifact_id, due_at):
-        with self._lock:
-            self.expiries[artifact_id] = due_at
+            self.retentions.pop(artifact_id, None)
+            self.expiries.pop(artifact_id, None)
 
     def due(self, now, limit=100):
         with self._lock:
@@ -305,6 +319,7 @@ def test_distributed_store_uses_real_server_object_key_across_service_instances(
     assert "object_key" not in artifact
     assert "envelope" not in record
     assert "Patent reference D1" not in json.dumps(record, ensure_ascii=False)
+    assert metadata_store.retentions[artifact["artifact_id"]] is None
     assert object_storage.puts == [("patent-agent-parse-only", record["object_key"])]
     assert b"Patent reference D1" in object_storage.objects[("patent-agent-parse-only", record["object_key"])]
 
@@ -313,6 +328,113 @@ def test_distributed_store_uses_real_server_object_key_across_service_instances(
     assert second.get_artifact(artifact["artifact_id"], request_scope, signature)["content_sha256"] == artifact["content_sha256"]
     assert second.delete_artifact(artifact["artifact_id"], request_scope, signature)["status"] == "deleted"
     assert not object_storage.objects
+
+
+def test_delete_failure_keeps_retryable_scope_bound_cleanup_metadata():
+    object_storage = FakeObjectStorage()
+    metadata_store = FakeMetadataStore()
+    service = ParseOnlyService(physical_parser=physical_parser, object_storage=object_storage, metadata_store=metadata_store)
+    artifact = create(service)
+    request_scope = scope()
+    signature = sign_scope(canonical_json(request_scope))
+    object_storage.fail_remove = True
+
+    with pytest.raises(ParseOnlyContractError) as error:
+        service.delete_artifact(artifact["artifact_id"], request_scope, signature)
+    assert error.value.code == "artifact_store_unavailable"
+    pending = metadata_store.get(artifact["artifact_id"])
+    assert pending["lifecycle"] == "deleted"
+    assert pending["cleanup_pending"] is True
+    assert pending["object_key"].startswith("parse-only/")
+
+    object_storage.fail_remove = False
+    service._sweep_expired()
+    assert not object_storage.objects
+    completed = metadata_store.get(artifact["artifact_id"])
+    assert completed["cleanup_pending"] is False
+    assert "object_key" not in completed
+
+    changed_scope = scope(case_id="case-other")
+    with pytest.raises(ParseOnlyContractError) as scope_error:
+        service.delete_artifact(artifact["artifact_id"], changed_scope, sign_scope(canonical_json(changed_scope)))
+    assert scope_error.value.code == "scope_mismatch"
+
+
+def test_expiry_encoded_object_key_cleans_orphan_after_metadata_loss():
+    now = [datetime(2026, 8, 15, 9, 0, tzinfo=timezone.utc)]
+    object_storage = FakeObjectStorage()
+    metadata_store = FakeMetadataStore()
+    service = ParseOnlyService(
+        physical_parser=physical_parser,
+        object_storage=object_storage,
+        metadata_store=metadata_store,
+        clock=lambda: now[0],
+        artifact_ttl=timedelta(seconds=1),
+    )
+    artifact = create(service)
+    metadata_store.records.pop(artifact["artifact_id"])
+    now[0] += timedelta(seconds=2)
+
+    service._sweep_expired()
+
+    assert not object_storage.objects
+    assert artifact["artifact_id"] not in metadata_store.expiries
+
+
+def test_distributed_backend_init_failures_are_safe_contract_errors(monkeypatch):
+    monkeypatch.setattr(parse_only_service_module, "_default_object_storage", lambda: (_ for _ in ()).throw(RuntimeError("backend init failed")))
+
+    with pytest.raises(ParseOnlyContractError) as error:
+        ParseOnlyService(physical_parser=physical_parser)
+
+    assert error.value.code == "artifact_store_unavailable"
+    assert "backend init failed" not in str(error.value)
+
+
+def test_strict_minio_adapter_does_not_turn_transport_failures_into_missing_objects():
+    class Client:
+        def remove_object(self, *_args):
+            raise OSError("MinIO unavailable")
+
+        def stat_object(self, *_args):
+            raise OSError("MinIO unavailable")
+
+    storage = StrictMinioParseOnlyObjectStorage(Client())
+
+    with pytest.raises(OSError, match="MinIO unavailable"):
+        storage.rm("patent-agent-parse-only", "parse-only/1/object.json")
+    with pytest.raises(OSError, match="MinIO unavailable"):
+        storage.obj_exist("patent-agent-parse-only", "parse-only/1/object.json")
+
+
+def test_redis_metadata_and_expiry_queue_are_written_in_one_transaction():
+    operations = []
+
+    class Pipeline:
+        def set(self, *args, **kwargs):
+            operations.append(("set", args, kwargs))
+            return self
+
+        def zadd(self, *args, **kwargs):
+            operations.append(("zadd", args, kwargs))
+            return self
+
+        def execute(self):
+            operations.append(("execute", (), {}))
+            return [True, 1]
+
+    class Redis:
+        def pipeline(self, *, transaction):
+            assert transaction is True
+            operations.append(("pipeline", (), {}))
+            return Pipeline()
+
+    store = RedisParseOnlyMetadataStore(Redis())
+    due_at = datetime(2026, 8, 15, 9, 15, tzinfo=timezone.utc)
+    store.put_and_schedule("pe-TEST", {"lifecycle": "active"}, None, due_at)
+
+    assert [operation[0] for operation in operations] == ["pipeline", "set", "zadd", "execute"]
+    assert operations[1][2]["ex"] is None
 
 
 def test_idle_janitor_removes_expired_object_and_keeps_scope_bound_tombstone():
