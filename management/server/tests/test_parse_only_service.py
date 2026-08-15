@@ -330,6 +330,51 @@ def test_writer_lease_protects_stale_replace_window_on_windows_and_posix(monkeyp
     assert not Path(f"{temporary_paths[0]}.lease").exists()
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows holds open lease files against unlink")
+def test_committed_windows_write_survives_concurrent_lease_cleanup(monkeypatch, tmp_path):
+    now = [datetime.now(timezone.utc)]
+    ttl = timedelta(seconds=1)
+    writer = ParseOnlyService(physical_parser=physical_parser, clock=lambda: now[0], artifact_ttl=ttl, store_dir=tmp_path)
+    sweeper = ParseOnlyService(physical_parser=physical_parser, clock=lambda: now[0], artifact_ttl=ttl, store_dir=tmp_path)
+    release_writer_lease = writer._release_writer_lease
+    held_probe = {"descriptor": None, "lease_path": None}
+
+    def release_then_hold_with_sweeper(descriptor):
+        release_writer_lease(descriptor)
+        lease_path = next(tmp_path.glob("pe-*.tmp.lease"))
+        probe_descriptor = sweeper._open_store_file(lease_path.name, os.O_RDWR)
+        assert sweeper._try_lock_writer_lease(probe_descriptor)
+        held_probe.update(descriptor=probe_descriptor, lease_path=lease_path)
+
+    monkeypatch.setattr(writer, "_release_writer_lease", release_then_hold_with_sweeper)
+
+    try:
+        artifact = create(writer)
+
+        request_scope = scope()
+        signature = sign_scope(canonical_json(request_scope))
+        envelope = writer.get_artifact(artifact["artifact_id"], request_scope, signature)
+        record_paths = list(tmp_path.glob("pe-*.json"))
+
+        assert artifact["status"] == "succeeded"
+        assert envelope["content_sha256"] == artifact["content_sha256"]
+        assert len(record_paths) == 1
+        assert record_paths[0].stem == artifact["artifact_id"]
+        assert json.loads(record_paths[0].read_text(encoding="utf-8"))["lifecycle"] == "active"
+        assert not list(tmp_path.glob("pe-*.tmp"))
+        assert held_probe["lease_path"].exists()
+    finally:
+        if held_probe["descriptor"] is not None:
+            sweeper._unlock_writer_lease(held_probe["descriptor"])
+            os.close(held_probe["descriptor"])
+
+    now[0] += timedelta(seconds=2)
+    sweeper._sweep_expired()
+
+    assert not held_probe["lease_path"].exists()
+    assert len(list(tmp_path.glob("pe-*.json"))) == 1
+
+
 def test_sweeper_holds_the_probe_lock_while_removing_a_stale_pair(monkeypatch, tmp_path):
     now = datetime(2026, 8, 14, 12, 0, tzinfo=timezone.utc)
     sweeper = ParseOnlyService(physical_parser=physical_parser, clock=lambda: now, artifact_ttl=timedelta(seconds=1), store_dir=tmp_path)

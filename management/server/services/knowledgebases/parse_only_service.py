@@ -330,6 +330,7 @@ class ParseOnlyService:
         temporary_path = path.with_suffix(f".{uuid.uuid4().hex}.tmp")
         lease_path = self._lease_path(temporary_path)
         replaced = False
+        committed = False
         lease_descriptor = None
         try:
             lease_descriptor = self._acquire_writer_lease(lease_path)
@@ -337,6 +338,7 @@ class ParseOnlyService:
             self._replace_record(temporary_path, path)
             replaced = True
             self._harden_file(path)
+            committed = True
         except ParseOnlyContractError:
             if replaced:
                 self._unlink_path(path)
@@ -351,7 +353,7 @@ class ParseOnlyService:
                     self._unlink_path(temporary_path)
             finally:
                 if lease_descriptor is not None:
-                    self._discard_writer_lease(lease_descriptor, lease_path)
+                    self._discard_writer_lease(lease_descriptor, lease_path, committed=committed)
 
     def _write_temporary_record(self, temporary_path: Path, payload: bytes) -> None:
         descriptor = None
@@ -469,17 +471,27 @@ class ParseOnlyService:
                     if created:
                         self._unlink_path(lease_path)
 
-    def _discard_writer_lease(self, descriptor: int, lease_path: Path) -> None:
+    def _discard_writer_lease(self, descriptor: int, lease_path: Path, *, committed: bool) -> None:
         if os.name == "posix":
             try:
                 self._unlink_path(lease_path)
             finally:
                 self._release_writer_lease(descriptor)
             return
+        release_error = None
         try:
             self._release_writer_lease(descriptor)
-        finally:
+        except ParseOnlyContractError as exc:
+            release_error = exc
+        try:
             self._unlink_path(lease_path)
+        except ParseOnlyContractError as exc:
+            cause = exc.__cause__
+            sharing_violation = isinstance(cause, PermissionError) and getattr(cause, "winerror", None) in (32, 33)
+            if not (committed and sharing_violation):
+                raise
+        if release_error is not None:
+            raise release_error
 
     def _release_writer_lease(self, descriptor: int) -> None:
         try:
