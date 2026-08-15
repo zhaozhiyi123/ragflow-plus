@@ -44,7 +44,7 @@ def clear_datasets():
 
 
 @pytest.fixture
-def client(monkeypatch):
+def client(monkeypatch, tmp_path):
     monkeypatch.setenv("PATENT_AGENT_PARSE_SCOPE_SECRET", SECRET)
     api_module = types.ModuleType("api")
     api_module.__path__ = []
@@ -69,7 +69,7 @@ def client(monkeypatch):
     route_module.manager = Blueprint("parse_only_http_test", __name__)
     sys.modules[spec.name] = route_module
     spec.loader.exec_module(route_module)
-    route_module.parse_only_service = ParseOnlyService(physical_parser=physical_parser)
+    route_module.parse_only_service = ParseOnlyService(physical_parser=physical_parser, store_dir=tmp_path / "http-store")
     app = Flask(__name__)
     app.register_blueprint(route_module.manager, url_prefix="/api/v1")
     test_client = app.test_client()
@@ -147,7 +147,7 @@ def test_route_init_failure_is_deferred_to_a_safe_http_contract(monkeypatch):
         return wrapped
 
     class FailingStoreService:
-        def __init__(self):
+        def __init__(self, **_kwargs):
             raise ParseOnlyContractError("artifact_store_unavailable")
 
     api_utils_module.token_required = token_required

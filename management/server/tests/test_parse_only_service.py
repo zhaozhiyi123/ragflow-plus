@@ -4,7 +4,10 @@ import json
 import os
 import stat
 import sys
+import threading
+import time
 import types
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -13,6 +16,10 @@ import pytest
 from management.server.services.knowledgebases.parse_only_service import (
     ParseOnlyContractError,
     ParseOnlyService,
+    PhysicalBlock,
+    PhysicalExtractionContent,
+    PhysicalExtractionEnvelope,
+    ParseRequestScope,
     canonical_json,
     sign_scope,
 )
@@ -46,10 +53,78 @@ def physical_parser(_: bytes):
     }
 
 
+class FakeObjectStorage:
+    def __init__(self):
+        self.objects = {}
+        self.puts = []
+        self.removals = []
+        self._lock = threading.Lock()
+
+    def put(self, bucket, object_key, payload):
+        with self._lock:
+            self.objects[(bucket, object_key)] = payload
+            self.puts.append((bucket, object_key))
+        return object()
+
+    def get(self, bucket, object_key):
+        with self._lock:
+            return self.objects.get((bucket, object_key))
+
+    def rm(self, bucket, object_key):
+        with self._lock:
+            self.objects.pop((bucket, object_key), None)
+            self.removals.append((bucket, object_key))
+
+    def obj_exist(self, bucket, object_key):
+        with self._lock:
+            return (bucket, object_key) in self.objects
+
+
+class FakeMetadataStore:
+    def __init__(self):
+        self.records = {}
+        self.expiries = {}
+        self._lock = threading.RLock()
+
+    @contextmanager
+    def lock(self, _artifact_id):
+        with self._lock:
+            yield
+
+    def get(self, artifact_id):
+        with self._lock:
+            value = self.records.get(artifact_id)
+            return json.loads(json.dumps(value)) if value is not None else None
+
+    def put(self, artifact_id, record, retention_seconds):
+        del retention_seconds
+        with self._lock:
+            self.records[artifact_id] = json.loads(json.dumps(record))
+
+    def delete(self, artifact_id):
+        with self._lock:
+            self.records.pop(artifact_id, None)
+
+    def schedule(self, artifact_id, due_at):
+        with self._lock:
+            self.expiries[artifact_id] = due_at
+
+    def due(self, now, limit=100):
+        with self._lock:
+            return [artifact_id for artifact_id, due_at in self.expiries.items() if due_at <= now][:limit]
+
+    def unschedule(self, artifact_id):
+        with self._lock:
+            self.expiries.pop(artifact_id, None)
+
+
 @pytest.fixture(autouse=True)
 def parse_scope_secret(monkeypatch, tmp_path):
     monkeypatch.setenv("PATENT_AGENT_PARSE_SCOPE_SECRET", SECRET)
-    monkeypatch.setenv("PATENT_AGENT_PARSE_ONLY_STORE_DIR", str(tmp_path / "shared-store"))
+    object_storage = FakeObjectStorage()
+    metadata_store = FakeMetadataStore()
+    monkeypatch.setattr(parse_only_service_module, "_default_object_storage", lambda: object_storage)
+    monkeypatch.setattr(parse_only_service_module, "_default_metadata_store", lambda: metadata_store)
 
 
 def create(service, request_scope=None, source_sha256=SOURCE_SHA256, **kwargs):
@@ -163,6 +238,111 @@ def test_parse_only_service_does_not_need_embedding_or_elasticsearch_collaborato
     service = ParseOnlyService(physical_parser=physical_parser)
 
     assert create(service)["status"] == "succeeded"
+
+
+def test_contract_models_are_strict_finite_and_standard_json_round_trip():
+    valid = {
+        "schema_version": "patent-physical-extraction-v1",
+        "source_sha256": SOURCE_SHA256,
+        "physical_extraction_profile": "mineru_pdf_v1",
+        "pages": [{"page_index": 0}],
+        "blocks": [
+            {
+                "block_id": "block-0001",
+                "page_index": 0,
+                "block_type": "text",
+                "text": "Patent reference D1",
+                "bbox": [10.0, 20.0, 30.0, 40.0],
+                "reading_order": 0,
+            }
+        ],
+    }
+
+    content = PhysicalExtractionContent.model_validate(valid)
+    standard_json = json.dumps(content.model_dump(mode="json"), ensure_ascii=False, allow_nan=False)
+    assert PhysicalExtractionContent.model_validate_json(standard_json) == content
+    request_scope = ParseRequestScope.model_validate(scope())
+    envelope = PhysicalExtractionEnvelope(
+        content=content,
+        content_sha256=hashlib.sha256(canonical_json(content)).hexdigest(),
+        scope_sha256=hashlib.sha256(canonical_json(request_scope)).hexdigest(),
+        created_at=datetime(2026, 8, 15, 9, 0, tzinfo=timezone.utc),
+    )
+    for model in (request_scope, envelope):
+        serialized = json.dumps(model.model_dump(mode="json"), ensure_ascii=False, allow_nan=False)
+        assert type(model).model_validate_json(serialized) == model
+
+    with pytest.raises(Exception):
+        PhysicalBlock.model_validate({**valid["blocks"][0], "page_index": "0"})
+    with pytest.raises(Exception):
+        PhysicalBlock.model_validate({**valid["blocks"][0], "bbox": ["10", "20", "30", "40"]})
+    for non_finite in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(Exception):
+            PhysicalBlock.model_validate({**valid["blocks"][0], "bbox": [10.0, 20.0, 30.0, non_finite]})
+        with pytest.raises((TypeError, ValueError)):
+            canonical_json({"bbox": [non_finite]})
+
+
+def test_distributed_store_uses_real_server_object_key_across_service_instances():
+    object_storage = FakeObjectStorage()
+    metadata_store = FakeMetadataStore()
+    first = ParseOnlyService(
+        physical_parser=physical_parser,
+        object_storage=object_storage,
+        metadata_store=metadata_store,
+        start_janitor=False,
+    )
+    second = ParseOnlyService(
+        physical_parser=physical_parser,
+        object_storage=object_storage,
+        metadata_store=metadata_store,
+        start_janitor=False,
+    )
+
+    artifact = create(first)
+    record = metadata_store.get(artifact["artifact_id"])
+    assert record["object_key"].startswith("parse-only/")
+    assert "object_key" not in artifact
+    assert "envelope" not in record
+    assert "Patent reference D1" not in json.dumps(record, ensure_ascii=False)
+    assert object_storage.puts == [("patent-agent-parse-only", record["object_key"])]
+    assert b"Patent reference D1" in object_storage.objects[("patent-agent-parse-only", record["object_key"])]
+
+    request_scope = scope()
+    signature = sign_scope(canonical_json(request_scope))
+    assert second.get_artifact(artifact["artifact_id"], request_scope, signature)["content_sha256"] == artifact["content_sha256"]
+    assert second.delete_artifact(artifact["artifact_id"], request_scope, signature)["status"] == "deleted"
+    assert not object_storage.objects
+
+
+def test_idle_janitor_removes_expired_object_and_keeps_scope_bound_tombstone():
+    now = [datetime(2026, 8, 15, 9, 0, tzinfo=timezone.utc)]
+    object_storage = FakeObjectStorage()
+    metadata_store = FakeMetadataStore()
+    service = ParseOnlyService(
+        physical_parser=physical_parser,
+        object_storage=object_storage,
+        metadata_store=metadata_store,
+        clock=lambda: now[0],
+        artifact_ttl=timedelta(milliseconds=20),
+        cleanup_interval=0.01,
+        start_janitor=True,
+    )
+    try:
+        artifact = create(service)
+        now[0] += timedelta(seconds=1)
+        deadline = time.monotonic() + 1
+        while object_storage.objects and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert not object_storage.objects
+        assert metadata_store.get(artifact["artifact_id"])["lifecycle"] == "expired"
+
+        changed_scope = scope(case_id="case-other")
+        with pytest.raises(ParseOnlyContractError) as error:
+            service.get_artifact(artifact["artifact_id"], changed_scope, sign_scope(canonical_json(changed_scope)))
+        assert error.value.code == "scope_mismatch"
+    finally:
+        service.stop_janitor()
 
 
 def test_parser_failures_are_mapped_to_a_stable_contract_code():
@@ -665,3 +845,72 @@ def test_physical_pdf_extraction_does_not_call_embedding_or_elasticsearch(monkey
     result = parser_module.extract_pdf_physical(PDF_BYTES)
 
     assert result["blocks"] == [{"block_id": "block-000000", "page_index": 0, "block_type": "text", "text": "Physical extraction", "bbox": [1, 2, 3, 4], "reading_order": 0}]
+
+
+def test_original_perform_parse_still_calls_embedding_and_elasticsearch(monkeypatch, tmp_path):
+    parser_module = _load_physical_parser_module(monkeypatch, tmp_path)
+    calls = {"embedding": 0, "index_created": 0, "indexed": 0}
+
+    class StoredObject:
+        def read(self):
+            return PDF_BYTES
+
+        def close(self):
+            pass
+
+    class MinioClient:
+        def bucket_exists(self, _bucket):
+            return True
+
+        def get_object(self, _bucket, _object_key):
+            return StoredObject()
+
+    class Indices:
+        def exists(self, *, index):
+            assert index == "ragflow_tenant-demo"
+            return False
+
+        def create(self, **_kwargs):
+            calls["index_created"] += 1
+
+    class ElasticsearchClient:
+        indices = Indices()
+
+        def index(self, **_kwargs):
+            calls["indexed"] += 1
+
+    class EmbeddingResponse:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"data": [{"embedding": [0.1, 0.2, 0.3]}]}
+
+    def embedding_post(*_args, **_kwargs):
+        calls["embedding"] += 1
+        return EmbeddingResponse()
+
+    monkeypatch.setattr(parser_module, "get_minio_client", lambda: MinioClient())
+    monkeypatch.setattr(parser_module, "get_es_client", lambda: ElasticsearchClient())
+    monkeypatch.setattr(parser_module.requests, "post", embedding_post)
+    monkeypatch.setattr(
+        parser_module,
+        "extract_pdf_physical",
+        lambda *_args, **_kwargs: {
+            "content_list": [{"type": "text", "text": "Physical extraction"}],
+            "middle_json_content": {"pdf_info": [{"preproc_blocks": [{"bbox": [1, 2, 3, 4]}]}]},
+            "temp_image_dir": None,
+            "temp_work_dir": None,
+        },
+    )
+
+    result = parser_module.perform_parse(
+        "doc-demo",
+        {"kb_id": "kb-demo", "location": "reference-D1.pdf", "type": "pdf", "name": "D1"},
+        {"parent_id": "source-bucket"},
+        {"llm_name": "bge-m3", "api_base": "https://embedding.example/v1", "api_key": "test-key"},
+        {"created_by": "tenant-demo"},
+    )
+
+    assert result == {"success": True, "chunk_count": 1}
+    assert calls == {"embedding": 2, "index_created": 1, "indexed": 1}

@@ -38,7 +38,7 @@ def _error(error: ParseOnlyContractError):
 def _service() -> ParseOnlyService:
     global parse_only_service
     if parse_only_service is None:
-        parse_only_service = ParseOnlyService()
+        parse_only_service = ParseOnlyService(start_janitor=True)
     return parse_only_service
 
 

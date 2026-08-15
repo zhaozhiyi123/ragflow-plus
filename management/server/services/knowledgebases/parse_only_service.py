@@ -3,15 +3,18 @@
 import hashlib
 import hmac
 import json
+import logging
+import math
 import os
 import stat
-import tempfile
+import threading
 import uuid
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Literal
 
-from pydantic import BaseModel, VERSION
+from pydantic import BaseModel, ConfigDict, field_validator
 
 
 UPSTREAM_COMMIT = "0c84e64c8dd8fe1d17988c1151e4dd817a96e60e"
@@ -21,15 +24,8 @@ PHYSICAL_EXTRACTION_PROFILE = "mineru_pdf_v1"
 ARTIFACT_STORE_UNAVAILABLE = "artifact_store_unavailable"
 
 
-if VERSION.startswith("2"):
-    from pydantic import ConfigDict
-
-    class _ContractModel(BaseModel):
-        model_config = ConfigDict(extra="forbid")
-else:
-    class _ContractModel(BaseModel):
-        class Config:
-            extra = "forbid"
+class _ContractModel(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, protected_namespaces=())
 
 
 class ParseRequestScope(_ContractModel):
@@ -54,6 +50,13 @@ class PhysicalBlock(_ContractModel):
     text: str
     bbox: list[float]
     reading_order: int
+
+    @field_validator("bbox")
+    @classmethod
+    def validate_finite_bbox(cls, value: list[float]) -> list[float]:
+        if not all(math.isfinite(coordinate) for coordinate in value):
+            raise ValueError("bbox coordinates must be finite")
+        return value
 
 
 class PhysicalExtractionContent(_ContractModel):
@@ -92,7 +95,7 @@ def _model_validate(model: type[BaseModel], value: Any) -> BaseModel:
 def canonical_json(value: Any) -> bytes:
     if isinstance(value, BaseModel):
         value = _model_dump(value)
-    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=_json_default).encode("utf-8")
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=_json_default, allow_nan=False).encode("utf-8")
 
 
 def _json_default(value: Any) -> str:
@@ -123,8 +126,107 @@ def sign_scope(canonical_scope: bytes, secret: bytes | None = None) -> str:
     return "hmac-sha256=" + hmac.new(secret, canonical_scope, hashlib.sha256).hexdigest()
 
 
+def _default_object_storage():
+    from rag.utils.storage_factory import STORAGE_IMPL
+
+    return STORAGE_IMPL
+
+
+class RedisParseOnlyMetadataStore:
+    """Shared lifecycle metadata and expiry queue; extracted text stays in object storage."""
+
+    def __init__(self, redis_client=None, key_prefix: str = "patent-agent:parse-only:v1"):
+        if redis_client is None:
+            from rag.utils.redis_conn import REDIS_CONN
+
+            redis_client = REDIS_CONN.REDIS
+        if redis_client is None:
+            raise ParseOnlyContractError(ARTIFACT_STORE_UNAVAILABLE)
+        self._redis = redis_client
+        self._key_prefix = key_prefix
+        self._expiry_key = f"{key_prefix}:expiry"
+
+    def _record_key(self, artifact_id: str) -> str:
+        return f"{self._key_prefix}:artifact:{artifact_id}"
+
+    @contextmanager
+    def lock(self, artifact_id: str):
+        lock = self._redis.lock(f"{self._key_prefix}:lock:{artifact_id}", timeout=30, blocking_timeout=5)
+        acquired = False
+        try:
+            acquired = bool(lock.acquire())
+            if not acquired:
+                raise ParseOnlyContractError(ARTIFACT_STORE_UNAVAILABLE)
+            yield
+        except ParseOnlyContractError:
+            raise
+        except Exception as exc:
+            raise ParseOnlyContractError(ARTIFACT_STORE_UNAVAILABLE) from exc
+        finally:
+            if acquired:
+                try:
+                    lock.release()
+                except Exception:
+                    logging.exception("Failed to release parse-only metadata lock")
+
+    def get(self, artifact_id: str) -> dict[str, Any] | None:
+        try:
+            raw = self._redis.get(self._record_key(artifact_id))
+            if raw is None:
+                return None
+            if isinstance(raw, bytes):
+                raw = raw.decode("utf-8")
+            value = json.loads(raw)
+            if not isinstance(value, dict):
+                raise ValueError("parse-only metadata must be an object")
+            return value
+        except Exception as exc:
+            raise ParseOnlyContractError(ARTIFACT_STORE_UNAVAILABLE) from exc
+
+    def put(self, artifact_id: str, record: dict[str, Any], retention_seconds: int) -> None:
+        try:
+            result = self._redis.set(
+                self._record_key(artifact_id),
+                canonical_json(record),
+                ex=max(1, int(retention_seconds)),
+            )
+            if not result:
+                raise RuntimeError("metadata write failed")
+        except Exception as exc:
+            raise ParseOnlyContractError(ARTIFACT_STORE_UNAVAILABLE) from exc
+
+    def delete(self, artifact_id: str) -> None:
+        try:
+            self._redis.delete(self._record_key(artifact_id))
+        except Exception as exc:
+            raise ParseOnlyContractError(ARTIFACT_STORE_UNAVAILABLE) from exc
+
+    def schedule(self, artifact_id: str, due_at: datetime) -> None:
+        try:
+            self._redis.zadd(self._expiry_key, {artifact_id: due_at.timestamp()})
+        except Exception as exc:
+            raise ParseOnlyContractError(ARTIFACT_STORE_UNAVAILABLE) from exc
+
+    def due(self, now: datetime, limit: int = 100) -> list[str]:
+        try:
+            values = self._redis.zrangebyscore(self._expiry_key, "-inf", now.timestamp(), start=0, num=limit)
+            return [value.decode("utf-8") if isinstance(value, bytes) else value for value in values]
+        except Exception as exc:
+            raise ParseOnlyContractError(ARTIFACT_STORE_UNAVAILABLE) from exc
+
+    def unschedule(self, artifact_id: str) -> None:
+        try:
+            self._redis.zrem(self._expiry_key, artifact_id)
+        except Exception as exc:
+            raise ParseOnlyContractError(ARTIFACT_STORE_UNAVAILABLE) from exc
+
+
+def _default_metadata_store():
+    return RedisParseOnlyMetadataStore()
+
+
 class ParseOnlyService:
-    """Stores short-lived artifacts in a shared, TTL-backed filesystem directory."""
+    """Stores short-lived extraction envelopes in object storage with Redis lifecycle state."""
 
     def __init__(
         self,
@@ -132,18 +234,37 @@ class ParseOnlyService:
         clock: Callable[[], datetime] | None = None,
         artifact_ttl: timedelta = timedelta(minutes=15),
         store_dir: Path | str | None = None,
+        object_storage=None,
+        metadata_store=None,
+        object_bucket: str | None = None,
+        cleanup_interval: float = 30.0,
+        start_janitor: bool = False,
     ):
         self._physical_parser = physical_parser or self._parse_pdf_physical
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._artifact_ttl = artifact_ttl
+        self._cleanup_interval = cleanup_interval
+        self._janitor_stop = threading.Event()
+        self._janitor_thread: threading.Thread | None = None
         self._store_dir_fd: int | None = None
+        self._distributed_store = store_dir is None
         try:
-            configured_dir = store_dir or os.environ.get("PATENT_AGENT_PARSE_ONLY_STORE_DIR")
-            self._store_dir = Path(configured_dir or Path(tempfile.gettempdir()) / "ragflow-plus-parse-only")
-            self._store_dir.mkdir(parents=True, exist_ok=True)
-            if os.name == "posix":
-                self._store_dir_fd = self._open_private_directory()
-            self._harden_directory()
+            if self._distributed_store:
+                self._object_storage = object_storage or _default_object_storage()
+                self._metadata_store = metadata_store or _default_metadata_store()
+                self._object_bucket = object_bucket or os.environ.get("PATENT_AGENT_PARSE_ONLY_BUCKET", "patent-agent-parse-only")
+                self._store_dir = None
+                if start_janitor:
+                    self.start_janitor()
+            else:
+                self._object_storage = None
+                self._metadata_store = None
+                self._object_bucket = None
+                self._store_dir = Path(store_dir)
+                self._store_dir.mkdir(parents=True, exist_ok=True)
+                if os.name == "posix":
+                    self._store_dir_fd = self._open_private_directory()
+                self._harden_directory()
         except ParseOnlyContractError:
             raise
         except OSError as exc:
@@ -154,6 +275,25 @@ class ParseOnlyService:
         from .document_parser import extract_pdf_physical
 
         return extract_pdf_physical(file_bytes)
+
+    def start_janitor(self) -> None:
+        if not self._distributed_store or (self._janitor_thread and self._janitor_thread.is_alive()):
+            return
+        self._janitor_stop.clear()
+        self._janitor_thread = threading.Thread(target=self._janitor_loop, name="parse-only-artifact-janitor", daemon=True)
+        self._janitor_thread.start()
+
+    def stop_janitor(self) -> None:
+        self._janitor_stop.set()
+        if self._janitor_thread and self._janitor_thread.is_alive():
+            self._janitor_thread.join(timeout=max(1.0, self._cleanup_interval * 2))
+
+    def _janitor_loop(self) -> None:
+        while not self._janitor_stop.wait(self._cleanup_interval):
+            try:
+                self._sweep_expired()
+            except ParseOnlyContractError:
+                logging.exception("Parse-only artifact janitor could not reach shared storage")
 
     def create_artifact(
         self,
@@ -224,19 +364,21 @@ class ParseOnlyService:
     def delete_artifact(self, artifact_id: str, parse_scope: dict[str, Any], scope_signature: str, tenant_id: str | None = None) -> dict[str, str]:
         self._sweep_expired()
         _, scope_sha256 = self._validate_scope(parse_scope, scope_signature, tenant_id)
-        artifact = self._read_record(artifact_id)
-        if artifact is not None:
-            try:
-                if not hmac.compare_digest(artifact["scope_sha256"], scope_sha256):
-                    raise ParseOnlyContractError("scope_mismatch")
-                if artifact["lifecycle"] == "expired":
-                    raise ParseOnlyContractError("artifact_expired")
-                if artifact["lifecycle"] == "active":
-                    self._write_tombstone(artifact_id, artifact["scope_sha256"], "deleted", self._parse_datetime(artifact["expires_at"]))
-            except ParseOnlyContractError:
-                raise
-            except (KeyError, TypeError, ValueError) as exc:
-                raise self._store_error(exc) from exc
+        lock = self._metadata_store.lock(artifact_id) if self._distributed_store else nullcontext()
+        with lock:
+            artifact = self._read_record(artifact_id)
+            if artifact is not None:
+                try:
+                    if not hmac.compare_digest(artifact["scope_sha256"], scope_sha256):
+                        raise ParseOnlyContractError("scope_mismatch")
+                    if artifact["lifecycle"] == "expired":
+                        raise ParseOnlyContractError("artifact_expired")
+                    if artifact["lifecycle"] == "active":
+                        self._write_tombstone(artifact_id, artifact["scope_sha256"], "deleted", self._parse_datetime(artifact["expires_at"]))
+                except ParseOnlyContractError:
+                    raise
+                except (KeyError, TypeError, ValueError) as exc:
+                    raise self._store_error(exc) from exc
         return {"status": "deleted", "artifact_id": artifact_id}
 
     def _validate_scope(self, parse_scope: dict[str, Any], scope_signature: str, tenant_id: str | None) -> tuple[ParseRequestScope, str]:
@@ -270,6 +412,9 @@ class ParseOnlyService:
 
     def _sweep_expired(self) -> None:
         now = self._clock()
+        if self._distributed_store:
+            self._sweep_distributed_expired(now)
+            return
         try:
             artifact_paths = self._store_paths(".json")
             temporary_paths = self._store_paths(".tmp")
@@ -292,7 +437,29 @@ class ParseOnlyService:
         except (KeyError, TypeError, ValueError, OSError) as exc:
             raise self._store_error(exc) from exc
 
+    def _sweep_distributed_expired(self, now: datetime) -> None:
+        try:
+            for artifact_id in self._metadata_store.due(now):
+                with self._metadata_store.lock(artifact_id):
+                    artifact = self._metadata_store.get(artifact_id)
+                    if artifact is None:
+                        self._metadata_store.unschedule(artifact_id)
+                        continue
+                    if artifact["lifecycle"] == "active" and now >= self._parse_datetime(artifact["expires_at"]):
+                        self._write_tombstone(artifact_id, artifact["scope_sha256"], "expired", now + self._artifact_ttl)
+                    elif artifact["lifecycle"] != "active" and now >= self._parse_datetime(artifact["tombstone_expires_at"]):
+                        self._metadata_store.delete(artifact_id)
+                        self._metadata_store.unschedule(artifact_id)
+        except ParseOnlyContractError:
+            raise
+        except (KeyError, TypeError, ValueError) as exc:
+            raise self._store_error(exc) from exc
+
     def _write_tombstone(self, artifact_id: str, scope_sha256: str, lifecycle: str, expires_at: datetime) -> None:
+        if self._distributed_store:
+            existing = self._metadata_store.get(artifact_id)
+            if existing and existing.get("object_key"):
+                self._remove_object(existing["object_key"])
         self._write_record(
             artifact_id,
             {
@@ -308,6 +475,29 @@ class ParseOnlyService:
         return self._store_dir / f"{artifact_id}.json"
 
     def _read_record(self, artifact_id: str) -> dict[str, Any] | None:
+        if self._distributed_store:
+            artifact = self._metadata_store.get(artifact_id)
+            if artifact is None or artifact.get("lifecycle") != "active":
+                return artifact
+            object_key = artifact.get("object_key")
+            if not isinstance(object_key, str) or not object_key.startswith("parse-only/"):
+                raise self._store_error(ValueError("invalid object key"))
+            try:
+                payload = self._object_storage.get(self._object_bucket, object_key)
+                if payload is None:
+                    raise OSError("object payload unavailable")
+                if isinstance(payload, str):
+                    payload = payload.encode("utf-8")
+                if _sha256(payload) != artifact.get("object_sha256"):
+                    raise ValueError("object hash mismatch")
+                validated_envelope = PhysicalExtractionEnvelope.model_validate_json(payload)
+                if _sha256(canonical_json(validated_envelope)) != artifact.get("envelope_sha256"):
+                    raise ValueError("envelope hash mismatch")
+                return {**artifact, "envelope": _model_dump(validated_envelope)}
+            except ParseOnlyContractError:
+                raise
+            except Exception as exc:
+                raise self._store_error(exc) from exc
         path = self._record_path(artifact_id)
         return self._read_record_path(path) if path else None
 
@@ -324,6 +514,9 @@ class ParseOnlyService:
             raise self._store_error(exc) from exc
 
     def _write_record(self, artifact_id: str, artifact: dict[str, Any]) -> None:
+        if self._distributed_store:
+            self._write_distributed_record(artifact_id, artifact)
+            return
         path = self._record_path(artifact_id)
         if path is None:
             raise ParseOnlyContractError("artifact_not_found")
@@ -354,6 +547,43 @@ class ParseOnlyService:
             finally:
                 if lease_descriptor is not None:
                     self._discard_writer_lease(lease_descriptor, lease_path, committed=committed)
+
+    def _write_distributed_record(self, artifact_id: str, artifact: dict[str, Any]) -> None:
+        try:
+            record = dict(artifact)
+            envelope = record.pop("envelope", None)
+            object_key = record.get("object_key")
+            object_written = False
+            if envelope is not None:
+                if not isinstance(object_key, str) or not object_key.startswith("parse-only/"):
+                    raise ValueError("invalid object key")
+                payload = canonical_json(envelope)
+                self._object_storage.put(self._object_bucket, object_key, payload)
+                if not self._object_storage.obj_exist(self._object_bucket, object_key):
+                    raise OSError("object write failed")
+                object_written = True
+                record["object_sha256"] = _sha256(payload)
+            due_at = self._parse_datetime(record.get("expires_at") or record["tombstone_expires_at"])
+            retention_seconds = max(1, int(self._artifact_ttl.total_seconds() * 2))
+            try:
+                self._metadata_store.put(artifact_id, record, retention_seconds)
+                self._metadata_store.schedule(artifact_id, due_at)
+            except Exception:
+                if object_written:
+                    self._remove_object(object_key)
+                raise
+        except ParseOnlyContractError:
+            raise
+        except Exception as exc:
+            raise self._store_error(exc) from exc
+
+    def _remove_object(self, object_key: str) -> None:
+        try:
+            self._object_storage.rm(self._object_bucket, object_key)
+            if self._object_storage.obj_exist(self._object_bucket, object_key):
+                raise OSError("object deletion failed")
+        except Exception as exc:
+            raise self._store_error(exc) from exc
 
     def _write_temporary_record(self, temporary_path: Path, payload: bytes) -> None:
         descriptor = None
