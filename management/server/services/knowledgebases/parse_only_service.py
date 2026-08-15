@@ -273,6 +273,7 @@ class ParseOnlyService:
         try:
             artifact_paths = self._store_paths(".json")
             temporary_paths = self._store_paths(".tmp")
+            lease_paths = self._store_paths(".lease")
         except OSError as exc:
             raise self._store_error(exc) from exc
         try:
@@ -284,6 +285,7 @@ class ParseOnlyService:
                     self._write_tombstone(path.stem, artifact["scope_sha256"], "expired", now + self._artifact_ttl)
                 elif artifact["lifecycle"] != "active" and now >= self._parse_datetime(artifact["tombstone_expires_at"]):
                     self._unlink_path(path)
+            self._sweep_stale_lease_files(lease_paths, now)
             self._sweep_stale_temporary_files(temporary_paths, now)
         except ParseOnlyContractError:
             raise
@@ -326,14 +328,12 @@ class ParseOnlyService:
         if path is None:
             raise ParseOnlyContractError("artifact_not_found")
         temporary_path = path.with_suffix(f".{uuid.uuid4().hex}.tmp")
+        lease_path = self._lease_path(temporary_path)
         replaced = False
-        descriptor = None
+        lease_descriptor = None
         try:
-            descriptor = self._write_temporary_record(temporary_path, canonical_json(artifact))
-            if os.name != "posix":
-                self._unlock_temporary_file(descriptor)
-                os.close(descriptor)
-                descriptor = None
+            lease_descriptor = self._acquire_writer_lease(lease_path)
+            self._write_temporary_record(temporary_path, canonical_json(artifact))
             self._replace_record(temporary_path, path)
             replaced = True
             self._harden_file(path)
@@ -346,38 +346,26 @@ class ParseOnlyService:
                 self._unlink_path(path)
             raise self._store_error(exc) from exc
         finally:
-            if descriptor is not None:
-                try:
-                    self._unlock_temporary_file(descriptor)
-                finally:
-                    os.close(descriptor)
-            if not replaced:
-                self._unlink_path(temporary_path)
+            try:
+                if not replaced:
+                    self._unlink_path(temporary_path)
+            finally:
+                if lease_descriptor is not None:
+                    self._discard_writer_lease(lease_descriptor, lease_path)
 
-    def _write_temporary_record(self, temporary_path: Path, payload: bytes) -> int:
+    def _write_temporary_record(self, temporary_path: Path, payload: bytes) -> None:
         descriptor = None
-        locked = False
         try:
             descriptor = self._open_store_file(temporary_path.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            os.write(descriptor, b"\0")
-            os.lseek(descriptor, 0, os.SEEK_SET)
-            self._lock_temporary_file(descriptor)
-            locked = True
-            os.lseek(descriptor, 0, os.SEEK_SET)
-            with os.fdopen(descriptor, "wb", closefd=False) as temporary_file:
+            with os.fdopen(descriptor, "wb") as temporary_file:
+                descriptor = None
                 temporary_file.write(payload)
                 temporary_file.flush()
                 os.fsync(temporary_file.fileno())
             self._harden_file(temporary_path)
-            return descriptor
-        except Exception:
+        finally:
             if descriptor is not None:
-                try:
-                    if locked:
-                        self._unlock_temporary_file(descriptor)
-                finally:
-                    os.close(descriptor)
-            raise
+                os.close(descriptor)
 
     def _sweep_stale_temporary_files(self, temporary_paths: list[Path], now: datetime) -> None:
         for path in temporary_paths:
@@ -387,61 +375,181 @@ class ParseOnlyService:
                 continue
             except OSError as exc:
                 raise self._store_error(exc) from exc
-            if now < modified_at + self._artifact_ttl or self._temporary_file_is_locked(path):
+            if now < modified_at + self._artifact_ttl:
                 continue
+            try:
+                self._store_stat(self._lease_path(path))
+                continue
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                raise self._store_error(exc) from exc
             self._unlink_path(path)
 
+    def _sweep_stale_lease_files(self, lease_paths: list[Path], now: datetime) -> None:
+        for lease_path in lease_paths:
+            descriptor = None
+            locked = False
+            remove_after_close = False
+            try:
+                descriptor = self._open_store_file(lease_path.name, os.O_RDWR)
+                locked = self._try_lock_writer_lease(descriptor)
+                if not locked:
+                    continue
+                opened_metadata = os.fstat(descriptor)
+                try:
+                    path_metadata = self._store_stat(lease_path)
+                except FileNotFoundError:
+                    continue
+                if (opened_metadata.st_dev, opened_metadata.st_ino) != (path_metadata.st_dev, path_metadata.st_ino):
+                    continue
+                lease_modified_at = datetime.fromtimestamp(opened_metadata.st_mtime, timezone.utc)
+                if now < lease_modified_at + self._artifact_ttl:
+                    continue
+                temporary_path = self._temporary_path_for_lease(lease_path)
+                try:
+                    temporary_modified_at = datetime.fromtimestamp(self._store_stat(temporary_path).st_mtime, timezone.utc)
+                except FileNotFoundError:
+                    remove_after_close = True
+                else:
+                    if now < temporary_modified_at + self._artifact_ttl:
+                        continue
+                    self._unlink_path(temporary_path)
+                    remove_after_close = True
+                if remove_after_close and os.name == "posix":
+                    self._unlink_path(lease_path)
+                    remove_after_close = False
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                raise self._store_error(exc) from exc
+            finally:
+                if descriptor is not None:
+                    try:
+                        if locked:
+                            self._unlock_writer_lease(descriptor)
+                    finally:
+                        os.close(descriptor)
+            if remove_after_close:
+                self._unlink_path(lease_path)
+
+    def _acquire_writer_lease(self, lease_path: Path) -> int:
+        descriptor = None
+        locked = False
+        acquired = False
+        created = False
+        try:
+            descriptor = self._open_store_file(lease_path.name, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
+            created = True
+            if os.write(descriptor, b"\0") != 1:
+                raise OSError("writer lease sentinel could not be written")
+            self._lock_writer_lease(descriptor)
+            locked = True
+            os.fsync(descriptor)
+            self._harden_file(lease_path)
+            opened_metadata = os.fstat(descriptor)
+            path_metadata = self._store_stat(lease_path)
+            if (opened_metadata.st_dev, opened_metadata.st_ino) != (path_metadata.st_dev, path_metadata.st_ino):
+                raise OSError("writer lease changed during acquisition")
+            acquired = True
+            return descriptor
+        except ParseOnlyContractError:
+            raise
+        except OSError as exc:
+            raise self._store_error(exc) from exc
+        finally:
+            if descriptor is not None and not acquired:
+                try:
+                    try:
+                        if locked:
+                            self._unlock_writer_lease(descriptor)
+                    finally:
+                        os.close(descriptor)
+                finally:
+                    if created:
+                        self._unlink_path(lease_path)
+
+    def _discard_writer_lease(self, descriptor: int, lease_path: Path) -> None:
+        if os.name == "posix":
+            try:
+                self._unlink_path(lease_path)
+            finally:
+                self._release_writer_lease(descriptor)
+            return
+        try:
+            self._release_writer_lease(descriptor)
+        finally:
+            self._unlink_path(lease_path)
+
+    def _release_writer_lease(self, descriptor: int) -> None:
+        try:
+            self._unlock_writer_lease(descriptor)
+        except OSError as exc:
+            raise self._store_error(exc) from exc
+        finally:
+            os.close(descriptor)
+
     @staticmethod
-    def _lock_temporary_file(descriptor: int) -> None:
+    def _lock_writer_lease(descriptor: int) -> None:
+        os.lseek(descriptor, 0, os.SEEK_SET)
         if os.name == "posix":
             import fcntl
 
             fcntl.flock(descriptor, fcntl.LOCK_EX)
-        elif os.name == "nt":
+            return
+        if os.name == "nt":
             import msvcrt
 
             msvcrt.locking(descriptor, msvcrt.LK_LOCK, 1)
+            return
+        raise OSError("unsupported writer lease platform")
 
     @staticmethod
-    def _unlock_temporary_file(descriptor: int) -> None:
+    def _try_lock_writer_lease(descriptor: int) -> bool:
+        os.lseek(descriptor, 0, os.SEEK_SET)
+        if os.name == "posix":
+            import fcntl
+
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return False
+            return True
+        if os.name == "nt":
+            import msvcrt
+
+            try:
+                msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)
+            except PermissionError:
+                return False
+            return True
+        raise OSError("unsupported writer lease platform")
+
+    @staticmethod
+    def _unlock_writer_lease(descriptor: int) -> None:
+        os.lseek(descriptor, 0, os.SEEK_SET)
         if os.name == "posix":
             import fcntl
 
             fcntl.flock(descriptor, fcntl.LOCK_UN)
-        elif os.name == "nt":
+            return
+        if os.name == "nt":
             import msvcrt
 
-            os.lseek(descriptor, 0, os.SEEK_SET)
             msvcrt.locking(descriptor, msvcrt.LK_UNLCK, 1)
+            return
+        raise OSError("unsupported writer lease platform")
 
-    def _temporary_file_is_locked(self, path: Path) -> bool:
-        descriptor = None
-        try:
-            descriptor = self._open_store_file(path.name, os.O_RDONLY)
-            if os.name == "posix":
-                import fcntl
+    @staticmethod
+    def _lease_path(temporary_path: Path) -> Path:
+        return Path(f"{temporary_path}.lease")
 
-                try:
-                    fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError:
-                    return True
-                fcntl.flock(descriptor, fcntl.LOCK_UN)
-            elif os.name == "nt":
-                import msvcrt
-
-                try:
-                    msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)
-                except OSError:
-                    return True
-                self._unlock_temporary_file(descriptor)
-            return False
-        except FileNotFoundError:
-            return True
-        except OSError as exc:
-            raise self._store_error(exc) from exc
-        finally:
-            if descriptor is not None:
-                os.close(descriptor)
+    @staticmethod
+    def _temporary_path_for_lease(lease_path: Path) -> Path:
+        suffix = ".lease"
+        if not lease_path.name.endswith(suffix):
+            raise ParseOnlyContractError(ARTIFACT_STORE_UNAVAILABLE)
+        return lease_path.with_name(lease_path.name[:-len(suffix)])
 
     def _harden_directory(self) -> None:
         if os.name != "posix":

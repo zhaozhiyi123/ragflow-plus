@@ -252,33 +252,73 @@ def test_stale_temporary_payloads_are_swept_without_touching_fresh_writes(tmp_pa
     assert fresh_tmp.exists()
 
 
-def test_stale_temporary_payload_is_not_swept_while_a_writer_holds_its_lock(monkeypatch, tmp_path):
-    now = [datetime(2026, 8, 14, 12, 0, tzinfo=timezone.utc)]
-    service = ParseOnlyService(physical_parser=physical_parser, clock=lambda: now[0], artifact_ttl=timedelta(seconds=10), store_dir=tmp_path)
-    locked_tmp = tmp_path / "pe-LOCKED.0123456789abcdef.tmp"
-    locked_tmp.write_text("Patent reference D1", encoding="utf-8")
-    os.utime(locked_tmp, (now[0].timestamp() - 11, now[0].timestamp() - 11))
-    monkeypatch.setattr(service, "_temporary_file_is_locked", lambda _path: True)
-
-    create(service)
-
-    assert locked_tmp.exists()
-
-
-@pytest.mark.skipif(os.name != "posix", reason="cross-worker advisory-lock race is verified on POSIX")
-def test_active_writer_lock_covers_the_replace_window(monkeypatch, tmp_path):
-    now = [datetime(2026, 8, 14, 12, 0, tzinfo=timezone.utc)]
+def test_active_writer_lock_survives_ttl_and_keeps_payload_private(tmp_path):
+    now = [datetime.now(timezone.utc)]
     writer = ParseOnlyService(physical_parser=physical_parser, clock=lambda: now[0], artifact_ttl=timedelta(seconds=1), store_dir=tmp_path)
     sweeper = ParseOnlyService(physical_parser=physical_parser, clock=lambda: now[0], artifact_ttl=timedelta(seconds=1), store_dir=tmp_path)
+    locked_tmp = tmp_path / "pe-LOCKED.0123456789abcdef.tmp"
+    lease_path = Path(f"{locked_tmp}.lease")
+    lease_descriptor = writer._acquire_writer_lease(lease_path)
+    try:
+        locked_tmp.write_text("Patent reference D1", encoding="utf-8")
+        stale_timestamp = now[0].timestamp() - 2
+        os.utime(locked_tmp, (stale_timestamp, stale_timestamp))
+        os.utime(lease_path, (stale_timestamp, stale_timestamp))
+
+        sweeper._sweep_expired()
+
+        assert locked_tmp.exists()
+        assert lease_path.exists()
+        assert os.fstat(lease_descriptor).st_size >= 1
+        if os.name == "posix":
+            assert stat.S_IMODE(lease_path.stat().st_mode) == 0o600
+    finally:
+        writer._release_writer_lease(lease_descriptor)
+        lease_path.unlink(missing_ok=True)
+
+
+def test_writer_lease_covers_descriptor_close_to_replace_window(monkeypatch, tmp_path):
+    now = [datetime.now(timezone.utc)]
+    writer = ParseOnlyService(physical_parser=physical_parser, clock=lambda: now[0], artifact_ttl=timedelta(seconds=1), store_dir=tmp_path)
+    sweeper = ParseOnlyService(physical_parser=physical_parser, clock=lambda: now[0], artifact_ttl=timedelta(seconds=1), store_dir=tmp_path)
+    write_temporary_record = writer._write_temporary_record
+    temporary_paths = []
+
+    def write_then_sweep(temporary_path, payload):
+        write_temporary_record(temporary_path, payload)
+        temporary_file = Path(temporary_path)
+        if not temporary_file.is_absolute():
+            temporary_file = tmp_path / temporary_file
+        now[0] += timedelta(seconds=2)
+        sweeper._sweep_expired()
+        temporary_paths.append(temporary_file)
+        assert temporary_file.exists()
+
+    monkeypatch.setattr(writer, "_write_temporary_record", write_then_sweep)
+
+    assert create(writer)["status"] == "succeeded"
+    assert len(temporary_paths) == 1
+    assert not temporary_paths[0].exists()
+    assert not Path(f"{temporary_paths[0]}.lease").exists()
+
+
+def test_writer_lease_protects_stale_replace_window_on_windows_and_posix(monkeypatch, tmp_path):
+    now = [datetime.now(timezone.utc)]
+    ttl = timedelta(seconds=1)
+    writer = ParseOnlyService(physical_parser=physical_parser, clock=lambda: now[0], artifact_ttl=ttl, store_dir=tmp_path)
+    sweeper = ParseOnlyService(physical_parser=physical_parser, clock=lambda: now[0], artifact_ttl=ttl, store_dir=tmp_path)
     replace = parse_only_service_module.os.replace
     temporary_paths = []
 
     def sweep_before_replace(temporary_path, destination_path, *args, **kwargs):
-        temporary_file = Path(temporary_path)
-        if not temporary_file.is_absolute():
-            temporary_file = tmp_path / temporary_file
-        os.utime(temporary_file, (now[0].timestamp() - 2, now[0].timestamp() - 2))
+        now[0] += timedelta(seconds=2)
+        temporary_file = tmp_path / Path(temporary_path).name
+        lease_path = Path(f"{temporary_file}.lease")
+        assert datetime.fromtimestamp(temporary_file.stat().st_mtime, timezone.utc) + ttl <= now[0]
+        assert datetime.fromtimestamp(lease_path.stat().st_mtime, timezone.utc) + ttl <= now[0]
         sweeper._sweep_expired()
+        assert temporary_file.exists()
+        assert lease_path.exists()
         temporary_paths.append(temporary_file)
         return replace(temporary_path, destination_path, *args, **kwargs)
 
@@ -287,6 +327,62 @@ def test_active_writer_lock_covers_the_replace_window(monkeypatch, tmp_path):
     assert create(writer)["status"] == "succeeded"
     assert len(temporary_paths) == 1
     assert not temporary_paths[0].exists()
+    assert not Path(f"{temporary_paths[0]}.lease").exists()
+
+
+def test_sweeper_holds_the_probe_lock_while_removing_a_stale_pair(monkeypatch, tmp_path):
+    now = datetime(2026, 8, 14, 12, 0, tzinfo=timezone.utc)
+    sweeper = ParseOnlyService(physical_parser=physical_parser, clock=lambda: now, artifact_ttl=timedelta(seconds=1), store_dir=tmp_path)
+    contender = ParseOnlyService(physical_parser=physical_parser, clock=lambda: now, artifact_ttl=timedelta(seconds=1), store_dir=tmp_path)
+    stale_tmp = tmp_path / "pe-STALE-PAIR.0123456789abcdef.tmp"
+    stale_lease = Path(f"{stale_tmp}.lease")
+    stale_tmp.write_text("Patent reference D1", encoding="utf-8")
+    stale_lease.write_bytes(b"\0")
+    stale_timestamp = now.timestamp() - 2
+    os.utime(stale_tmp, (stale_timestamp, stale_timestamp))
+    os.utime(stale_lease, (stale_timestamp, stale_timestamp))
+    lock_attempts = []
+    unlink_path = sweeper._unlink_path
+
+    def inspect_lock_before_unlink(path):
+        if path == stale_tmp:
+            descriptor = contender._open_store_file(stale_lease.name, os.O_RDWR)
+            acquired = False
+            try:
+                acquired = contender._try_lock_writer_lease(descriptor)
+                lock_attempts.append(acquired)
+            finally:
+                if acquired:
+                    contender._unlock_writer_lease(descriptor)
+                os.close(descriptor)
+        unlink_path(path)
+
+    monkeypatch.setattr(sweeper, "_unlink_path", inspect_lock_before_unlink)
+
+    sweeper._sweep_expired()
+
+    assert lock_attempts == [False]
+    assert not stale_tmp.exists()
+    assert not stale_lease.exists()
+
+
+def test_stale_writer_tmp_and_lease_files_are_bounded_after_a_crash(tmp_path):
+    now = [datetime(2026, 8, 14, 12, 0, tzinfo=timezone.utc)]
+    service = ParseOnlyService(physical_parser=physical_parser, clock=lambda: now[0], artifact_ttl=timedelta(seconds=1), store_dir=tmp_path)
+    stale_tmp = tmp_path / "pe-STALE.0123456789abcdef.tmp"
+    stale_lease = Path(f"{stale_tmp}.lease")
+    completed_lease = tmp_path / "pe-COMPLETED.0123456789abcdef.tmp.lease"
+    stale_tmp.write_text("Patent reference D1", encoding="utf-8")
+    stale_lease.write_bytes(b"\0")
+    completed_lease.write_bytes(b"\0")
+    for path in (stale_tmp, stale_lease, completed_lease):
+        os.utime(path, (now[0].timestamp() - 2, now[0].timestamp() - 2))
+
+    create(service)
+
+    assert not stale_tmp.exists()
+    assert not stale_lease.exists()
+    assert not completed_lease.exists()
 
 
 def test_failed_atomic_write_cleans_its_temporary_payload_and_uses_contract_error(monkeypatch, tmp_path):
@@ -302,6 +398,7 @@ def test_failed_atomic_write_cleans_its_temporary_payload_and_uses_contract_erro
 
     assert error.value.code == "artifact_store_unavailable"
     assert not list(tmp_path.glob("pe-*.tmp"))
+    assert not list(tmp_path.glob("pe-*.lease"))
 
 
 def test_store_initialization_and_read_failures_are_safe_contract_errors(monkeypatch, tmp_path):
@@ -357,7 +454,10 @@ def test_posix_temporary_artifact_file_is_private(monkeypatch, tmp_path):
     service = ParseOnlyService(physical_parser=physical_parser, store_dir=tmp_path / "private-store")
 
     def inspect_temporary_file(temporary_path, _destination_path):
-        assert stat.S_IMODE(temporary_path.stat().st_mode) == 0o600
+        temporary_file = Path(temporary_path)
+        if not temporary_file.is_absolute():
+            temporary_file = service._store_dir / temporary_file
+        assert stat.S_IMODE(temporary_file.stat().st_mode) == 0o600
         raise OSError("replace failure")
 
     monkeypatch.setattr(parse_only_service_module.os, "replace", inspect_temporary_file)
