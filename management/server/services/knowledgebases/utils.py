@@ -1,7 +1,7 @@
 from datetime import datetime
 
-from database import get_db_connection
-from utils import generate_uuid
+from management.server.database import get_db_connection
+from management.server.utils import generate_uuid
 
 from . import logger
 

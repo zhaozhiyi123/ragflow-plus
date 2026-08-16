@@ -14,8 +14,8 @@ COPY agentic_reasoning ./agentic_reasoning
 # 复制前端源代码目录
 COPY web ./web
 
-# 安装特定版本的 transformers 和相关依赖
-RUN uv pip install transformers==4.49.0 torch==2.7.0 torchvision==0.22.0
+# 安装 parse-only MinerU 运行时及既有模型依赖
+RUN uv pip install magic-pdf==1.3.12 transformers==4.49.0 torch==2.7.0 torchvision==0.22.0
 
 # 复制 Docker 相关文件
 COPY docker/service_conf.yaml.template ./conf/service_conf.yaml.template

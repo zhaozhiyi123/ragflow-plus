@@ -2,8 +2,12 @@ import hashlib
 import importlib.util
 import io
 import json
+import subprocess
 import sys
+import tempfile
 import threading
+import textwrap
+import tomllib
 import types
 from functools import wraps
 from pathlib import Path
@@ -11,13 +15,93 @@ from pathlib import Path
 import pytest
 from flask import Blueprint, Flask, jsonify, request
 
-from management.server.services.knowledgebases.parse_only_service import ParseOnlyContractError, ParseOnlyService, canonical_json, sign_scope
-from management.server.services.knowledgebases import parse_only_service as parse_only_service_module
+if "api" not in sys.modules:
+    api_package = types.ModuleType("api")
+    api_package.__path__ = [str(Path(__file__).resolve().parents[5] / "api")]
+    sys.modules["api"] = api_package
+
+from api.parse_only_service import ParseOnlyContractError, ParseOnlyService, canonical_json, sign_scope
+from api import parse_only_service as parse_only_service_module
 
 
 PDF_BYTES = b"%PDF-1.7\nreference patent D1\n%%EOF"
 SOURCE_SHA256 = hashlib.sha256(PDF_BYTES).hexdigest()
 SECRET = "parse-only-http-test-secret"
+
+
+def test_formal_api_image_imports_and_registers_parse_only_without_management_backend():
+    repository_root = Path(__file__).resolve().parents[5]
+    dockerfile_text = (repository_root / "Dockerfile").read_text(encoding="utf-8")
+    copied_roots = {
+        line.split()[1].removeprefix("./")
+        for line in dockerfile_text.splitlines()
+        if line.startswith("COPY ") and len(line.split()) >= 3
+    }
+    runtime_files = [
+        repository_root / "api" / "apps" / "sdk" / "parse_only.py",
+        repository_root / "api" / "parse_only_service.py",
+        repository_root / "api" / "parse_only_physical.py",
+    ]
+    for runtime_file in runtime_files:
+        assert runtime_file.is_file()
+        assert runtime_file.relative_to(repository_root).parts[0] in copied_roots
+
+    project = tomllib.loads((repository_root / "pyproject.toml").read_text(encoding="utf-8"))
+    assert "api" in project["tool"]["setuptools"]["packages"]
+    assert "magic-pdf==1.3.12" in project["project"]["dependencies"]
+    assert "magic-pdf==1.3.12" in dockerfile_text
+
+    script = textwrap.dedent(
+        """
+        import builtins
+        import importlib.util
+        import sys
+        import types
+        from pathlib import Path
+
+        from flask import Blueprint
+
+        beartype_package = types.ModuleType("beartype")
+        beartype_claw = types.ModuleType("beartype.claw")
+        beartype_claw.beartype_this_package = lambda: None
+        sys.modules["beartype"] = beartype_package
+        sys.modules["beartype.claw"] = beartype_claw
+
+        real_import = builtins.__import__
+        def reject_management(name, *args, **kwargs):
+            if name == "management" or name.startswith("management."):
+                raise AssertionError(f"formal API runtime imported {name}")
+            return real_import(name, *args, **kwargs)
+        builtins.__import__ = reject_management
+
+        import api.parse_only_physical
+        import api.parse_only_service
+
+        api_utils = types.ModuleType("api.utils.api_utils")
+        api_utils.token_required = lambda function: function
+        api_utils_package = types.ModuleType("api.utils")
+        sys.modules["api.utils"] = api_utils_package
+        sys.modules["api.utils.api_utils"] = api_utils
+
+        route_path = Path("api/apps/sdk/parse_only.py").resolve()
+        spec = importlib.util.spec_from_file_location("formal_parse_only_route", route_path)
+        route = importlib.util.module_from_spec(spec)
+        route.manager = Blueprint("formal_parse_only_route", __name__)
+        sys.modules[spec.name] = route
+        spec.loader.exec_module(route)
+        assert route.create_parse_only_artifact
+        assert route.download_parse_only_artifact
+        assert route.delete_parse_only_artifact
+        """
+    )
+    completed = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=repository_root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
 
 
 def scope(**overrides):
@@ -42,6 +126,12 @@ def physical_parser(_: bytes):
 @pytest.fixture(autouse=True)
 def clear_datasets():
     yield
+
+
+@pytest.fixture
+def tmp_path():
+    with tempfile.TemporaryDirectory(prefix="ragflow-parse-only-http-test-") as directory:
+        yield Path(directory)
 
 
 @pytest.fixture

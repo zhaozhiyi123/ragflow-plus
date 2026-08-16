@@ -4,8 +4,8 @@ import threading
 
 from flask import Blueprint, jsonify, request
 
+from api.parse_only_service import ParseOnlyContractError, ParseOnlyService
 from api.utils.api_utils import token_required
-from management.server.services.knowledgebases.parse_only_service import ParseOnlyContractError, ParseOnlyService
 
 
 try:

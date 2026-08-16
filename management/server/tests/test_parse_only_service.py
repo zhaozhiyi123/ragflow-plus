@@ -4,6 +4,7 @@ import json
 import os
 import stat
 import sys
+import tempfile
 import threading
 import time
 import types
@@ -13,7 +14,12 @@ from pathlib import Path
 
 import pytest
 
-from management.server.services.knowledgebases.parse_only_service import (
+if "api" not in sys.modules:
+    api_package = types.ModuleType("api")
+    api_package.__path__ = [str(Path(__file__).parents[3] / "api")]
+    sys.modules["api"] = api_package
+
+from api.parse_only_service import (
     ParseOnlyContractError,
     ParseOnlyService,
     PhysicalBlock,
@@ -25,7 +31,8 @@ from management.server.services.knowledgebases.parse_only_service import (
     canonical_json,
     sign_scope,
 )
-from management.server.services.knowledgebases import parse_only_service as parse_only_service_module
+from api.parse_only_physical import extract_pdf_physical
+from api import parse_only_service as parse_only_service_module
 
 
 PDF_BYTES = b"%PDF-1.7\nreference patent D1\n%%EOF"
@@ -133,12 +140,18 @@ class FakeMetadataStore:
 
 
 @pytest.fixture(autouse=True)
-def parse_scope_secret(monkeypatch, tmp_path):
+def parse_scope_secret(monkeypatch):
     monkeypatch.setenv("PATENT_AGENT_PARSE_SCOPE_SECRET", SECRET)
     object_storage = FakeObjectStorage()
     metadata_store = FakeMetadataStore()
     monkeypatch.setattr(parse_only_service_module, "_default_object_storage", lambda: object_storage)
     monkeypatch.setattr(parse_only_service_module, "_default_metadata_store", lambda: metadata_store)
+
+
+@pytest.fixture
+def tmp_path():
+    with tempfile.TemporaryDirectory(prefix="ragflow-parse-only-test-") as directory:
+        yield Path(directory)
 
 
 def create(service, request_scope=None, source_sha256=SOURCE_SHA256, **kwargs):
@@ -941,10 +954,10 @@ def test_posix_store_path_replacement_is_rejected_before_subsequent_use(tmp_path
 
 
 def test_preserved_pdf_work_directory_is_cleaned_when_extraction_fails(monkeypatch, tmp_path):
-    parser_module = _load_physical_parser_module(monkeypatch, tmp_path, fail_pipeline=True)
+    _load_physical_parser_module(monkeypatch, tmp_path, fail_pipeline=True)
 
     with pytest.raises(RuntimeError, match="MinerU failure"):
-        parser_module.extract_pdf_physical(PDF_BYTES, preserve_working_files=True)
+        extract_pdf_physical(PDF_BYTES, preserve_working_files=True)
 
     assert not (tmp_path / "parse_only_physical-test_").exists()
 
@@ -1003,7 +1016,7 @@ def _load_physical_parser_module(monkeypatch, tmp_path, fail_pipeline=False):
         "parse_only_parser_test.utils": utils,
         "parse_only_parser_test.excel_parser": excel_parser,
         "parse_only_parser_test.rag_tokenizer": rag_tokenizer,
-        "database": database,
+        "management.server.database": database,
         "magic_pdf": types.ModuleType("magic_pdf"),
         "magic_pdf.config": types.ModuleType("magic_pdf.config"),
         "magic_pdf.config.enums": types.SimpleNamespace(SupportedPdfParseMethod=types.SimpleNamespace(OCR="ocr")),
@@ -1034,9 +1047,9 @@ def _load_physical_parser_module(monkeypatch, tmp_path, fail_pipeline=False):
 
 
 def test_physical_pdf_extraction_does_not_call_embedding_or_elasticsearch(monkeypatch, tmp_path):
-    parser_module = _load_physical_parser_module(monkeypatch, tmp_path)
+    _load_physical_parser_module(monkeypatch, tmp_path)
 
-    result = parser_module.extract_pdf_physical(PDF_BYTES)
+    result = ParseOnlyService._parse_pdf_physical(PDF_BYTES)
 
     assert result["blocks"] == [{"block_id": "block-000000", "page_index": 0, "block_type": "text", "text": "Physical extraction", "bbox": [1, 2, 3, 4], "reading_order": 0}]
 
