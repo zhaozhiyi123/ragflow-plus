@@ -1,3 +1,8 @@
+[build-system]
+requires = []
+build-backend = "ragflow_build"
+backend-path = ["."]
+
 [project]
 name = "ragflow"
 version = "0.18.0"

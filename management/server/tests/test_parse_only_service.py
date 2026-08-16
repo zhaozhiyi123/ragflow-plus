@@ -56,6 +56,10 @@ MANAGEMENT_DOCUMENT_PARSER_IMPORT_SCRIPT = textwrap.dedent(
     tokenizer.RagTokenizer = type("RagTokenizer", (), {"tokenize": lambda *_: ""})
     sys.modules["services.knowledgebases.rag_tokenizer"] = tokenizer
 
+    excel_parser = types.ModuleType("services.knowledgebases.excel_parser")
+    excel_parser.parse_excel_file = lambda _path: []
+    sys.modules["services.knowledgebases.excel_parser"] = excel_parser
+
     utils = types.ModuleType("services.knowledgebases.utils")
     utils._create_task_record = lambda *_: None
     utils._update_document_progress = lambda *_args, **_kwargs: None
@@ -140,6 +144,12 @@ def test_wheel_install_exposes_parse_only_service_and_route_without_management(t
     repository_root = Path(__file__).resolve().parents[3]
     wheel_dir = tmp_path / "wheel"
     venv_dir = tmp_path / "venv"
+    pyproject = (repository_root / "pyproject.toml").read_text(encoding="utf-8")
+    assert pyproject.startswith('[build-system]\nrequires = []\nbuild-backend = "ragflow_build"\nbackend-path = ["."]\n')
+    source_build_artifacts = {
+        path: path.exists()
+        for path in (repository_root / "build", repository_root / "ragflow.egg-info")
+    }
     subprocess.run(
         [
             sys.executable,
@@ -147,8 +157,7 @@ def test_wheel_install_exposes_parse_only_service_and_route_without_management(t
             "pip",
             "wheel",
             "--no-deps",
-            "--ignore-requires-python",
-            "--no-build-isolation",
+            "--no-index",
             "--wheel-dir",
             str(wheel_dir),
             str(repository_root),
@@ -168,7 +177,7 @@ def test_wheel_install_exposes_parse_only_service_and_route_without_management(t
     venv_python = venv_dir / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
     wheel = next(wheel_dir.glob("ragflow-*.whl"))
     subprocess.run(
-        [str(venv_python), "-m", "pip", "install", "--no-deps", "--ignore-requires-python", str(wheel)],
+        [str(venv_python), "-m", "pip", "install", "--no-index", "--no-deps", str(wheel)],
         cwd=tmp_path,
         capture_output=True,
         text=True,
@@ -182,7 +191,17 @@ def test_wheel_install_exposes_parse_only_service_and_route_without_management(t
         import types
         from pathlib import Path
 
-        from flask import Blueprint
+        flask = types.ModuleType("flask")
+        class Blueprint:
+            def __init__(self, *_args, **_kwargs):
+                pass
+            def route(self, *_args, **_kwargs):
+                return lambda function: function
+        flask.Blueprint = Blueprint
+        flask.jsonify = lambda value: value
+        flask.request = types.SimpleNamespace(headers={}, files={}, form={})
+        sys.modules["flask"] = flask
+
         from ragflow_parse_only.service import ParseOnlyService
 
         beartype = types.ModuleType("beartype")
@@ -190,6 +209,9 @@ def test_wheel_install_exposes_parse_only_service_and_route_without_management(t
         beartype_claw.beartype_this_package = lambda: None
         sys.modules["beartype"] = beartype
         sys.modules["beartype.claw"] = beartype_claw
+        dotenv = types.ModuleType("dotenv")
+        dotenv.load_dotenv = lambda *_args, **_kwargs: None
+        sys.modules["dotenv"] = dotenv
         import api
         assert "site-packages" in api.__file__
 
@@ -231,6 +253,10 @@ def test_wheel_install_exposes_parse_only_service_and_route_without_management(t
     )
 
     assert completed.returncode == 0, completed.stderr
+    assert source_build_artifacts == {
+        path: path.exists()
+        for path in source_build_artifacts
+    }
 
 
 def scope(**overrides):
