@@ -34,6 +34,7 @@ from flask_login import LoginManager
 from api import settings
 from api.utils.api_utils import server_error_response
 from api.constants import API_VERSION
+from .page_loader import search_pages_path
 
 __all__ = ["app"]
 
@@ -91,17 +92,6 @@ login_manager = LoginManager()
 login_manager.init_app(app)
 
 commands.register_commands(app)
-
-
-def search_pages_path(pages_dir):
-    app_path_list = [
-        path for path in pages_dir.glob("*_app.py") if not path.name.startswith(".")
-    ]
-    api_path_list = [
-        path for path in pages_dir.glob("*sdk/*.py") if not path.name.startswith(".")
-    ]
-    app_path_list.extend(api_path_list)
-    return app_path_list
 
 
 def register_page(page_path):

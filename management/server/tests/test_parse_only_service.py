@@ -2,9 +2,12 @@ import hashlib
 import importlib.util
 import json
 import os
+import shutil
 import stat
+import subprocess
 import sys
 import tempfile
+import textwrap
 import threading
 import time
 import types
@@ -14,12 +17,11 @@ from pathlib import Path
 
 import pytest
 
-if "api" not in sys.modules:
-    api_package = types.ModuleType("api")
-    api_package.__path__ = [str(Path(__file__).parents[3] / "api")]
-    sys.modules["api"] = api_package
+MANAGEMENT_SERVER_ROOT = Path(__file__).resolve().parents[1]
+if str(MANAGEMENT_SERVER_ROOT) not in sys.path:
+    sys.path.insert(0, str(MANAGEMENT_SERVER_ROOT))
 
-from api.parse_only_service import (
+from ragflow_parse_only.service import (
     ParseOnlyContractError,
     ParseOnlyService,
     PhysicalBlock,
@@ -31,13 +33,204 @@ from api.parse_only_service import (
     canonical_json,
     sign_scope,
 )
-from api.parse_only_physical import extract_pdf_physical
-from api import parse_only_service as parse_only_service_module
+from ragflow_parse_only.physical import extract_pdf_physical
+from ragflow_parse_only import service as parse_only_service_module
 
 
 PDF_BYTES = b"%PDF-1.7\nreference patent D1\n%%EOF"
 SOURCE_SHA256 = hashlib.sha256(PDF_BYTES).hexdigest()
 SECRET = "parse-only-test-secret"
+
+MANAGEMENT_DOCUMENT_PARSER_IMPORT_SCRIPT = textwrap.dedent(
+    """
+    import sys
+    import types
+
+    database = types.ModuleType("database")
+    database.MINIO_CONFIG = {}
+    database.get_es_client = lambda: None
+    database.get_minio_client = lambda: None
+    sys.modules["database"] = database
+
+    tokenizer = types.ModuleType("services.knowledgebases.rag_tokenizer")
+    tokenizer.RagTokenizer = type("RagTokenizer", (), {"tokenize": lambda *_: ""})
+    sys.modules["services.knowledgebases.rag_tokenizer"] = tokenizer
+
+    utils = types.ModuleType("services.knowledgebases.utils")
+    utils._create_task_record = lambda *_: None
+    utils._update_document_progress = lambda *_args, **_kwargs: None
+    utils._update_kb_chunk_count = lambda *_: None
+    utils.generate_uuid = lambda: "management-import-test"
+    utils.get_bbox_from_block = lambda block: block.get("bbox", [0, 0, 0, 0])
+    sys.modules["services.knowledgebases.utils"] = utils
+
+    magic_pdf = types.ModuleType("magic_pdf")
+    magic_pdf_config = types.ModuleType("magic_pdf.config")
+    magic_pdf_enums = types.ModuleType("magic_pdf.config.enums")
+    magic_pdf_enums.SupportedPdfParseMethod = types.SimpleNamespace(OCR="ocr")
+    magic_pdf_data = types.ModuleType("magic_pdf.data")
+    magic_pdf_reader_writer = types.ModuleType("magic_pdf.data.data_reader_writer")
+    magic_pdf_reader_writer.FileBasedDataReader = object
+    magic_pdf_reader_writer.FileBasedDataWriter = object
+    magic_pdf_dataset = types.ModuleType("magic_pdf.data.dataset")
+    magic_pdf_dataset.PymuDocDataset = object
+    magic_pdf_read_api = types.ModuleType("magic_pdf.data.read_api")
+    magic_pdf_read_api.read_local_images = lambda *_: None
+    magic_pdf_read_api.read_local_office = lambda *_: None
+    magic_pdf_model = types.ModuleType("magic_pdf.model")
+    magic_pdf_analyze = types.ModuleType("magic_pdf.model.doc_analyze_by_custom_model")
+    magic_pdf_analyze.doc_analyze = lambda *_args, **_kwargs: None
+    sys.modules.update({
+        "magic_pdf": magic_pdf,
+        "magic_pdf.config": magic_pdf_config,
+        "magic_pdf.config.enums": magic_pdf_enums,
+        "magic_pdf.data": magic_pdf_data,
+        "magic_pdf.data.data_reader_writer": magic_pdf_reader_writer,
+        "magic_pdf.data.dataset": magic_pdf_dataset,
+        "magic_pdf.data.read_api": magic_pdf_read_api,
+        "magic_pdf.model": magic_pdf_model,
+        "magic_pdf.model.doc_analyze_by_custom_model": magic_pdf_analyze,
+    })
+
+    from services.knowledgebases import document_parser
+
+    assert document_parser.perform_parse
+    assert "api" not in sys.modules
+    """
+)
+
+
+def test_management_source_startup_imports_document_parser_without_api_package():
+    repository_root = Path(__file__).resolve().parents[3]
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            MANAGEMENT_DOCUMENT_PARSER_IMPORT_SCRIPT,
+        ],
+        cwd=repository_root / "management" / "server",
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert completed.returncode == 0, completed.stderr
+
+
+def test_management_docker_layout_imports_document_parser_without_api_package(tmp_path):
+    repository_root = Path(__file__).resolve().parents[3]
+    docker_app_dir = tmp_path / "app"
+    shutil.copytree(repository_root / "management" / "server", docker_app_dir)
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            MANAGEMENT_DOCUMENT_PARSER_IMPORT_SCRIPT,
+        ],
+        cwd=docker_app_dir,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert completed.returncode == 0, completed.stderr
+
+
+def test_wheel_install_exposes_parse_only_service_and_route_without_management(tmp_path):
+    repository_root = Path(__file__).resolve().parents[3]
+    wheel_dir = tmp_path / "wheel"
+    venv_dir = tmp_path / "venv"
+    subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pip",
+            "wheel",
+            "--no-deps",
+            "--ignore-requires-python",
+            "--no-build-isolation",
+            "--wheel-dir",
+            str(wheel_dir),
+            str(repository_root),
+        ],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    subprocess.run(
+        [sys.executable, "-m", "venv", "--system-site-packages", str(venv_dir)],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    venv_python = venv_dir / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    wheel = next(wheel_dir.glob("ragflow-*.whl"))
+    subprocess.run(
+        [str(venv_python), "-m", "pip", "install", "--no-deps", "--ignore-requires-python", str(wheel)],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+
+    script = textwrap.dedent(
+        """
+        import importlib.util
+        import sys
+        import types
+        from pathlib import Path
+
+        from flask import Blueprint
+        from ragflow_parse_only.service import ParseOnlyService
+
+        beartype = types.ModuleType("beartype")
+        beartype_claw = types.ModuleType("beartype.claw")
+        beartype_claw.beartype_this_package = lambda: None
+        sys.modules["beartype"] = beartype
+        sys.modules["beartype.claw"] = beartype_claw
+        import api
+        assert "site-packages" in api.__file__
+
+        api_utils = types.ModuleType("api.utils.api_utils")
+        api_utils.token_required = lambda function: function
+        sys.modules["api.utils.api_utils"] = api_utils
+
+        route_path = next(
+            Path(path) / "api" / "apps" / "sdk" / "parse_only.py"
+            for path in sys.path
+            if (Path(path) / "api" / "apps" / "sdk" / "parse_only.py").is_file()
+        )
+        assert "site-packages" in str(route_path)
+
+        page_loader_path = route_path.parents[1] / "page_loader.py"
+        page_loader_spec = importlib.util.spec_from_file_location("installed_page_loader", page_loader_path)
+        page_loader = importlib.util.module_from_spec(page_loader_spec)
+        page_loader_spec.loader.exec_module(page_loader)
+        assert route_path in page_loader.search_pages_path(route_path.parents[1])
+
+        spec = importlib.util.spec_from_file_location("installed_parse_only_route", route_path)
+        route = importlib.util.module_from_spec(spec)
+        route.manager = Blueprint("installed_parse_only_route", __name__)
+        sys.modules[spec.name] = route
+        spec.loader.exec_module(route)
+
+        assert route.create_parse_only_artifact
+        assert route.download_parse_only_artifact
+        assert route.delete_parse_only_artifact
+        assert not any(name == "management" or name.startswith("management.") for name in sys.modules)
+        """
+    )
+    completed = subprocess.run(
+        [str(venv_python), "-c", script],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert completed.returncode == 0, completed.stderr
 
 
 def scope(**overrides):
@@ -1016,7 +1209,7 @@ def _load_physical_parser_module(monkeypatch, tmp_path, fail_pipeline=False):
         "parse_only_parser_test.utils": utils,
         "parse_only_parser_test.excel_parser": excel_parser,
         "parse_only_parser_test.rag_tokenizer": rag_tokenizer,
-        "management.server.database": database,
+        "database": database,
         "magic_pdf": types.ModuleType("magic_pdf"),
         "magic_pdf.config": types.ModuleType("magic_pdf.config"),
         "magic_pdf.config.enums": types.SimpleNamespace(SupportedPdfParseMethod=types.SimpleNamespace(OCR="ocr")),

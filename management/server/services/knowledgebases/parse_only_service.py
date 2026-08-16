@@ -1,6 +1,6 @@
-"""Compatibility imports for the parse-only runtime now owned by the API image."""
+"""Compatibility imports for the shared parse-only runtime."""
 
-from api.parse_only_service import (
+from ragflow_parse_only.service import (
     ParseOnlyContractError,
     ParseOnlyService,
     ParseRequestScope,

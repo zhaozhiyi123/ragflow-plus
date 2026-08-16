@@ -14,8 +14,7 @@ from io import StringIO
 from urllib.parse import urlparse
 
 import requests
-from api.parse_only_physical import extract_pdf_physical
-from management.server.database import MINIO_CONFIG, get_es_client, get_minio_client
+from database import MINIO_CONFIG, get_es_client, get_minio_client
 from magic_pdf.config.enums import SupportedPdfParseMethod
 from magic_pdf.data.data_reader_writer import FileBasedDataReader, FileBasedDataWriter
 from magic_pdf.data.dataset import PymuDocDataset
@@ -26,6 +25,7 @@ from . import logger
 from .excel_parser import parse_excel_file
 from .rag_tokenizer import RagTokenizer
 from .utils import _create_task_record, _update_document_progress, _update_kb_chunk_count, generate_uuid, get_bbox_from_block
+from ragflow_parse_only.physical import extract_pdf_physical
 
 tknzr = RagTokenizer()
 

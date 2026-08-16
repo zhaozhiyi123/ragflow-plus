@@ -142,7 +142,11 @@ full = [
 ]
 
 [tool.setuptools]
-packages = ['rag', 'api', 'sdk', 'helm','agent', 'graphrag', 'flask_session', 'intergrations', 'agentic_reasoning']
+
+[tool.setuptools.packages.find]
+where = [".", "management/server"]
+include = ["agent*", "agentic_reasoning*", "api*", "flask_session*", "graphrag*", "intergrations*", "rag*", "ragflow_parse_only*", "sdk*"]
+namespaces = true
 
 [[tool.uv.index]]
 url = "https://mirrors.aliyun.com/pypi/simple"

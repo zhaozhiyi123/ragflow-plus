@@ -341,7 +341,7 @@ class ParseOnlyService:
 
     @staticmethod
     def _parse_pdf_physical(file_bytes: bytes) -> dict[str, Any]:
-        from api.parse_only_physical import extract_pdf_physical
+        from ragflow_parse_only.physical import extract_pdf_physical
 
         return extract_pdf_physical(file_bytes)
 

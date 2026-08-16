@@ -6,6 +6,7 @@ WORKDIR /ragflow
 
 # 复制 Python 相关代码目录
 COPY api ./api
+COPY management/server/ragflow_parse_only ./ragflow_parse_only
 COPY conf ./conf
 COPY rag ./rag
 COPY graphrag ./graphrag

@@ -2,6 +2,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -15,13 +16,12 @@ from pathlib import Path
 import pytest
 from flask import Blueprint, Flask, jsonify, request
 
-if "api" not in sys.modules:
-    api_package = types.ModuleType("api")
-    api_package.__path__ = [str(Path(__file__).resolve().parents[5] / "api")]
-    sys.modules["api"] = api_package
+MANAGEMENT_SERVER_ROOT = Path(__file__).resolve().parents[5] / "management" / "server"
+if str(MANAGEMENT_SERVER_ROOT) not in sys.path:
+    sys.path.insert(0, str(MANAGEMENT_SERVER_ROOT))
 
-from api.parse_only_service import ParseOnlyContractError, ParseOnlyService, canonical_json, sign_scope
-from api import parse_only_service as parse_only_service_module
+from ragflow_parse_only.service import ParseOnlyContractError, ParseOnlyService, canonical_json, sign_scope
+from ragflow_parse_only import service as parse_only_service_module
 
 
 PDF_BYTES = b"%PDF-1.7\nreference patent D1\n%%EOF"
@@ -29,27 +29,28 @@ SOURCE_SHA256 = hashlib.sha256(PDF_BYTES).hexdigest()
 SECRET = "parse-only-http-test-secret"
 
 
-def test_formal_api_image_imports_and_registers_parse_only_without_management_backend():
+def test_formal_api_image_imports_and_registers_parse_only_without_management_backend(tmp_path):
     repository_root = Path(__file__).resolve().parents[5]
     dockerfile_text = (repository_root / "Dockerfile").read_text(encoding="utf-8")
-    copied_roots = {
-        line.split()[1].removeprefix("./")
-        for line in dockerfile_text.splitlines()
-        if line.startswith("COPY ") and len(line.split()) >= 3
-    }
     runtime_files = [
         repository_root / "api" / "apps" / "sdk" / "parse_only.py",
-        repository_root / "api" / "parse_only_service.py",
-        repository_root / "api" / "parse_only_physical.py",
+        repository_root / "management" / "server" / "ragflow_parse_only" / "service.py",
+        repository_root / "management" / "server" / "ragflow_parse_only" / "physical.py",
     ]
     for runtime_file in runtime_files:
         assert runtime_file.is_file()
-        assert runtime_file.relative_to(repository_root).parts[0] in copied_roots
+    assert "COPY api ./api" in dockerfile_text
+    assert "COPY management/server/ragflow_parse_only ./ragflow_parse_only" in dockerfile_text
 
     project = tomllib.loads((repository_root / "pyproject.toml").read_text(encoding="utf-8"))
-    assert "api" in project["tool"]["setuptools"]["packages"]
+    assert "api*" in project["tool"]["setuptools"]["packages"]["find"]["include"]
+    assert "ragflow_parse_only*" in project["tool"]["setuptools"]["packages"]["find"]["include"]
     assert "magic-pdf==1.3.12" in project["project"]["dependencies"]
     assert "magic-pdf==1.3.12" in dockerfile_text
+
+    image_root = tmp_path / "ragflow"
+    shutil.copytree(repository_root / "api", image_root / "api")
+    shutil.copytree(repository_root / "management" / "server" / "ragflow_parse_only", image_root / "ragflow_parse_only")
 
     script = textwrap.dedent(
         """
@@ -74,14 +75,16 @@ def test_formal_api_image_imports_and_registers_parse_only_without_management_ba
             return real_import(name, *args, **kwargs)
         builtins.__import__ = reject_management
 
-        import api.parse_only_physical
-        import api.parse_only_service
+        import api
 
         api_utils = types.ModuleType("api.utils.api_utils")
         api_utils.token_required = lambda function: function
-        api_utils_package = types.ModuleType("api.utils")
-        sys.modules["api.utils"] = api_utils_package
         sys.modules["api.utils.api_utils"] = api_utils
+
+        from ragflow_parse_only.physical import extract_pdf_physical
+        from ragflow_parse_only.service import ParseOnlyService
+        assert extract_pdf_physical
+        assert ParseOnlyService
 
         route_path = Path("api/apps/sdk/parse_only.py").resolve()
         spec = importlib.util.spec_from_file_location("formal_parse_only_route", route_path)
@@ -96,7 +99,7 @@ def test_formal_api_image_imports_and_registers_parse_only_without_management_ba
     )
     completed = subprocess.run(
         [sys.executable, "-c", script],
-        cwd=repository_root,
+        cwd=image_root,
         capture_output=True,
         text=True,
         check=False,
@@ -123,6 +126,21 @@ def physical_parser(_: bytes):
     return {"pages": [{"page_index": 0}], "blocks": [{"block_id": "block-0001", "page_index": 0, "block_type": "text", "text": "Patent reference D1", "bbox": [10, 20, 30, 40], "reading_order": 0}]}
 
 
+def _install_token_required(monkeypatch, token_required):
+    beartype_package = types.ModuleType("beartype")
+    beartype_claw = types.ModuleType("beartype.claw")
+    beartype_claw.beartype_this_package = lambda: None
+    monkeypatch.setitem(sys.modules, "beartype", beartype_package)
+    monkeypatch.setitem(sys.modules, "beartype.claw", beartype_claw)
+
+    import api
+
+    assert Path(api.__file__).resolve().parent == Path(__file__).resolve().parents[5] / "api"
+    api_utils_module = types.ModuleType("api.utils.api_utils")
+    api_utils_module.token_required = token_required
+    monkeypatch.setitem(sys.modules, "api.utils.api_utils", api_utils_module)
+
+
 @pytest.fixture(autouse=True)
 def clear_datasets():
     yield
@@ -137,10 +155,6 @@ def tmp_path():
 @pytest.fixture
 def client(monkeypatch, tmp_path):
     monkeypatch.setenv("PATENT_AGENT_PARSE_SCOPE_SECRET", SECRET)
-    api_module = types.ModuleType("api")
-    api_module.__path__ = []
-    utils_module = types.ModuleType("api.utils")
-    api_utils_module = types.ModuleType("api.utils.api_utils")
 
     def token_required(func):
         @wraps(func)
@@ -150,10 +164,7 @@ def client(monkeypatch, tmp_path):
             return func(*args, tenant_id="tenant-demo", **kwargs)
         return wrapped
 
-    api_utils_module.token_required = token_required
-    monkeypatch.setitem(sys.modules, "api", api_module)
-    monkeypatch.setitem(sys.modules, "api.utils", utils_module)
-    monkeypatch.setitem(sys.modules, "api.utils.api_utils", api_utils_module)
+    _install_token_required(monkeypatch, token_required)
     route_path = Path(__file__).resolve().parents[5] / "api" / "apps" / "sdk" / "parse_only.py"
     spec = importlib.util.spec_from_file_location("parse_only_http_test_route", route_path)
     route_module = importlib.util.module_from_spec(spec)
@@ -226,10 +237,6 @@ def test_artifact_store_failure_has_a_safe_stable_http_contract(client):
 
 def test_route_init_failure_is_deferred_to_a_safe_http_contract(monkeypatch):
     monkeypatch.setenv("PATENT_AGENT_PARSE_SCOPE_SECRET", SECRET)
-    api_module = types.ModuleType("api")
-    api_module.__path__ = []
-    utils_module = types.ModuleType("api.utils")
-    api_utils_module = types.ModuleType("api.utils.api_utils")
 
     def token_required(func):
         @wraps(func)
@@ -241,10 +248,7 @@ def test_route_init_failure_is_deferred_to_a_safe_http_contract(monkeypatch):
         def __init__(self, **_kwargs):
             raise ParseOnlyContractError("artifact_store_unavailable")
 
-    api_utils_module.token_required = token_required
-    monkeypatch.setitem(sys.modules, "api", api_module)
-    monkeypatch.setitem(sys.modules, "api.utils", utils_module)
-    monkeypatch.setitem(sys.modules, "api.utils.api_utils", api_utils_module)
+    _install_token_required(monkeypatch, token_required)
     monkeypatch.setattr(parse_only_service_module, "ParseOnlyService", FailingStoreService)
     route_path = Path(__file__).resolve().parents[5] / "api" / "apps" / "sdk" / "parse_only.py"
     spec = importlib.util.spec_from_file_location("parse_only_http_init_failure_route", route_path)
