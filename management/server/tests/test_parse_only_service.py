@@ -2,6 +2,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -11,6 +12,7 @@ import textwrap
 import threading
 import time
 import types
+import zipfile
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -140,35 +142,76 @@ def test_management_docker_layout_imports_document_parser_without_api_package(tm
     assert completed.returncode == 0, completed.stderr
 
 
+def _standard_build_python_or_skip():
+    candidates = (sys.executable, getattr(sys, "_base_executable", ""), shutil.which("python"))
+    for candidate in dict.fromkeys(candidate for candidate in candidates if candidate):
+        probe = subprocess.run(
+            [candidate, "-c", "import sys, setuptools.build_meta; print(int(sys.version_info >= (3, 13)))"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if probe.returncode == 0:
+            return candidate, probe.stdout.strip() == "1"
+    pytest.skip("No Python interpreter with setuptools.build_meta is available for wheel smoke testing")
+
+
+def _copy_distribution_source(repository_root, build_source):
+    for filename in ("pyproject.toml", "README.md", "LICENSE"):
+        shutil.copy2(repository_root / filename, build_source / filename)
+    for relative_path in (
+        "agent",
+        "agentic_reasoning",
+        "api",
+        "flask_session",
+        "graphrag",
+        "intergrations",
+        "rag",
+        "sdk",
+        "management/server/ragflow_parse_only",
+    ):
+        source = repository_root / relative_path
+        if source.is_dir():
+            shutil.copytree(source, build_source / relative_path)
+
+
 def test_wheel_install_exposes_parse_only_service_and_route_without_management(tmp_path):
     repository_root = Path(__file__).resolve().parents[3]
     wheel_dir = tmp_path / "wheel"
     venv_dir = tmp_path / "venv"
+    build_source = tmp_path / "source"
     pyproject = (repository_root / "pyproject.toml").read_text(encoding="utf-8")
-    assert pyproject.startswith('[build-system]\nrequires = []\nbuild-backend = "ragflow_build"\nbackend-path = ["."]\n')
+    assert pyproject.startswith('[build-system]\nrequires = ["setuptools>=72"]\nbuild-backend = "setuptools.build_meta"\n')
+    build_python, ignore_requires_python = _standard_build_python_or_skip()
+    build_source.mkdir()
+    _copy_distribution_source(repository_root, build_source)
     source_build_artifacts = {
         path: path.exists()
         for path in (repository_root / "build", repository_root / "ragflow.egg-info")
     }
+    wheel_command = [
+        build_python,
+        "-m",
+        "pip",
+        "wheel",
+        "--no-deps",
+        "--no-index",
+        "--no-build-isolation",
+        "--wheel-dir",
+        str(wheel_dir),
+    ]
+    if ignore_requires_python:
+        wheel_command.append("--ignore-requires-python")
+    wheel_command.append(str(build_source))
     subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "pip",
-            "wheel",
-            "--no-deps",
-            "--no-index",
-            "--wheel-dir",
-            str(wheel_dir),
-            str(repository_root),
-        ],
+        wheel_command,
         cwd=tmp_path,
         capture_output=True,
         text=True,
         check=True,
     )
     subprocess.run(
-        [sys.executable, "-m", "venv", "--system-site-packages", str(venv_dir)],
+        [build_python, "-m", "venv", "--system-site-packages", str(venv_dir)],
         cwd=tmp_path,
         capture_output=True,
         text=True,
@@ -176,8 +219,19 @@ def test_wheel_install_exposes_parse_only_service_and_route_without_management(t
     )
     venv_python = venv_dir / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
     wheel = next(wheel_dir.glob("ragflow-*.whl"))
+    with zipfile.ZipFile(wheel) as archive:
+        metadata = archive.read("ragflow-0.18.0.dist-info/METADATA").decode("utf-8")
+    assert "Provides-Extra: full" in metadata
+    assert re.search(r"Requires-Dist: bcembedding.*extra == ['\"]full['\"]", metadata)
+    assert "Description-Content-Type: text/markdown" in metadata
+    assert "GNU AFFERO GENERAL PUBLIC LICENSE" in metadata
+    assert "Star History" in metadata
+    install_command = [str(venv_python), "-m", "pip", "install", "--no-index", "--no-deps"]
+    if ignore_requires_python:
+        install_command.append("--ignore-requires-python")
+    install_command.append(str(wheel))
     subprocess.run(
-        [str(venv_python), "-m", "pip", "install", "--no-index", "--no-deps", str(wheel)],
+        install_command,
         cwd=tmp_path,
         capture_output=True,
         text=True,

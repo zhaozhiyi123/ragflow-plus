@@ -1,7 +1,6 @@
 [build-system]
-requires = []
-build-backend = "ragflow_build"
-backend-path = ["."]
+requires = ["setuptools>=72"]
+build-backend = "setuptools.build_meta"
 
 [project]
 name = "ragflow"
