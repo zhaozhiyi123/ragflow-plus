@@ -15,6 +15,8 @@ import types
 import zipfile
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from functools import wraps
+from io import BytesIO
 from pathlib import Path
 
 import pytest
@@ -434,6 +436,125 @@ def create(service, request_scope=None, source_sha256=SOURCE_SHA256, **kwargs):
         physical_extraction_profile="mineru_pdf_v1", parse_scope=request_scope,
         scope_signature=sign_scope(canonical_json(request_scope)), **kwargs,
     )
+
+
+@pytest.mark.parametrize(
+    ("created_at", "expected_created_at"),
+    [
+        (
+            datetime(2026, 8, 16, 0, 0, 0, tzinfo=timezone.utc),
+            "2026-08-16T00:00:00.000000Z",
+        ),
+        (
+            datetime(2026, 8, 16, 0, 0, 0, 123456, tzinfo=timezone.utc),
+            "2026-08-16T00:00:00.123456Z",
+        ),
+    ],
+)
+def test_canonical_json_uses_fixed_six_digit_utc_datetimes_for_models(
+    created_at, expected_created_at
+):
+    content = PhysicalExtractionContent.model_validate(
+        {
+            "schema_version": "patent-physical-extraction-v1",
+            "source_sha256": SOURCE_SHA256,
+            "physical_extraction_profile": "mineru_pdf_v1",
+            **physical_parser(PDF_BYTES),
+        }
+    )
+    envelope = PhysicalExtractionEnvelope(
+        content=content,
+        content_sha256=hashlib.sha256(canonical_json(content)).hexdigest(),
+        scope_sha256=hashlib.sha256(
+            canonical_json(ParseRequestScope.model_validate(scope()))
+        ).hexdigest(),
+        created_at=created_at,
+    )
+
+    assert json.loads(canonical_json(envelope))["created_at"] == expected_created_at
+
+
+@pytest.mark.parametrize(
+    "created_at",
+    [
+        datetime(2026, 8, 16, 0, 0, 0, tzinfo=timezone.utc),
+        datetime(2026, 8, 16, 0, 0, 0, 123456, tzinfo=timezone.utc),
+    ],
+)
+def test_envelope_hash_survives_store_and_get_canonical_validation(created_at):
+    from flask import Blueprint, Flask
+
+    service = ParseOnlyService(
+        physical_parser=physical_parser,
+        clock=lambda: created_at,
+        start_janitor=False,
+    )
+    request_scope = scope()
+    canonical_scope = canonical_json(ParseRequestScope.model_validate(request_scope))
+    scope_signature = sign_scope(canonical_scope)
+
+    api_utils = types.ModuleType("api.utils.api_utils")
+
+    def token_required(function):
+        @wraps(function)
+        def decorated(*args, **kwargs):
+            return function(*args, tenant_id=request_scope["tenant_id"], **kwargs)
+
+        return decorated
+
+    api_utils.token_required = token_required
+    route_path = (
+        MANAGEMENT_SERVER_ROOT.parents[1]
+        / "api"
+        / "apps"
+        / "sdk"
+        / "parse_only.py"
+    )
+    route_name = f"parse_only_http_test_{created_at.microsecond}"
+    spec = importlib.util.spec_from_file_location(route_name, route_path)
+    route = importlib.util.module_from_spec(spec)
+    route.manager = Blueprint(route_name, __name__)
+
+    original_api_utils = sys.modules.get("api.utils.api_utils")
+    sys.modules["api.utils.api_utils"] = api_utils
+    sys.modules[route_name] = route
+    try:
+        spec.loader.exec_module(route)
+        route.parse_only_service = service
+        app = Flask(route_name)
+        app.register_blueprint(route.manager, url_prefix="/api/v1")
+        client = app.test_client()
+
+        created = client.post(
+            "/api/v1/parse-only",
+            data={
+                "file": (BytesIO(PDF_BYTES), "reference.pdf"),
+                "source_sha256": SOURCE_SHA256,
+                "physical_extraction_profile": "mineru_pdf_v1",
+                "parse_scope": canonical_scope.decode("utf-8"),
+            },
+            headers={"X-Parse-Scope-Signature": scope_signature},
+        )
+        summary = created.get_json()
+        downloaded = client.get(
+            f"/api/v1/parse-only/artifacts/{summary['artifact_id']}",
+            headers={
+                "X-Parse-Scope": canonical_scope.decode("utf-8"),
+                "X-Parse-Scope-Signature": scope_signature,
+            },
+        )
+    finally:
+        sys.modules.pop(route_name, None)
+        if original_api_utils is None:
+            sys.modules.pop("api.utils.api_utils", None)
+        else:
+            sys.modules["api.utils.api_utils"] = original_api_utils
+
+    assert created.status_code == 201
+    assert downloaded.status_code == 200
+    validated = PhysicalExtractionEnvelope.model_validate_json(downloaded.data)
+
+    assert hashlib.sha256(canonical_json(validated)).hexdigest() == summary["envelope_sha256"]
 
 
 def test_same_physical_content_has_deterministic_content_hash_and_fresh_envelope():

@@ -87,6 +87,12 @@ def _model_dump(value: BaseModel) -> dict[str, Any]:
     return value.dict()
 
 
+def _model_dump_for_canonical_json(value: BaseModel) -> dict[str, Any]:
+    if hasattr(value, "model_dump"):
+        return value.model_dump(mode="python")
+    return value.dict()
+
+
 def _model_validate(model: type[BaseModel], value: Any) -> BaseModel:
     if hasattr(model, "model_validate"):
         return model.model_validate(value)
@@ -95,7 +101,7 @@ def _model_validate(model: type[BaseModel], value: Any) -> BaseModel:
 
 def canonical_json(value: Any) -> bytes:
     if isinstance(value, BaseModel):
-        value = _model_dump(value)
+        value = _model_dump_for_canonical_json(value)
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=_json_default, allow_nan=False).encode("utf-8")
 
 
